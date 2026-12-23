@@ -10,18 +10,18 @@
 
 | Spec Section / Concept | Implementation Location | Notes |
 |------------------------|--------------------------|-------|
-| §2 Parameters (curve, hash, info, pqkem, aead, Encode*) | `primitives/` + `LABELS::PQXDH_*` | X25519, SHA-256/HKDF, ML-KEM-768 profile, AES-256-GCM. Domain-separated info strings frozen. |
+| §2 Parameters (curve, hash, info, pqkem, aead, Encode*) | `primitives/` + `LABELS::PQXDH_*` | X25519, SHA-256/HKDF, ML-KEM-1024 profile, AES-256-GCM. Domain-separated info strings frozen. |
 | Identity Key (IK) | `prekeys::IdentityKeyPair` | X25519 long-term. |
 | Signed Prekey (SPK) | `prekeys::SignedPrekey` | Medium-term, signature under identity. |
 | One-time EC Prekey (OPK) | `prekeys::OneTimeEcPrekey` | Explicit model; consumption is atomic via storage (to be completed with Storage trait). |
 | Last-resort PQ Prekey / One-time PQ Prekey | `prekeys::LastResortPqPrekey`, `OneTimePqPrekey` | Explicit distinction; `is_pq_one_time` flag on bundle. |
 | Prekey identifiers | `EcPrekeyId`, `PqPrekeyId` | Opaque u32. Wrong-ID lookup rejected in `bob_process`. |
 | Signatures (XEdDSA) | `primitives::xeddsa` + `PublicPrekeyBundle::validate` | XEd25519 from the public XEdDSA spec (Rev 1), using dalek + SHA-512. |
-| Bundle validation | `PublicPrekeyBundle::validate` | Rejects invalid signatures, all-zero keys, structural problems. |
+| Bundle validation | `PublicPrekeyBundle::validate` | Rejects invalid signatures, all-zero keys, structural problems. Both sides also refuse X25519 keys that are not in canonical form. |
 | Alice initiation | `pqxdh::alice_initiate` | Exactly follows the ordered DH + KEM steps of the public spec. |
 | Bob processing | `pqxdh::bob_process` | Symmetric recomputation of SK and AD. |
 | Associated Data construction | Inside both `alice_initiate` and `bob_process` | `EncodeEC(IKA) \|\| EncodeEC(IKB) \|\| EncodeKEM(PQPKB)`. PQPK binding included to mitigate the re-encapsulation attack described in the public specification. |
-| Shared-secret derivation | `primitives::kdf::pqxdh_kdf` | Spec §2.2: IKM = F \|\| KM, salt = 32 zero bytes, info = `VoiceChat_CURVE25519_SHA-256_ML-KEM-768`. |
+| Shared-secret derivation | `primitives::kdf::pqxdh_kdf` | Spec §2.2: IKM = F \|\| KM, salt = 32 zero bytes, info = `VoiceChat_CURVE25519_SHA-256_ML-KEM-1024`. |
 | Prekey consumption | Explicit models + future transactional Storage | One-time prekeys must be marked consumed before SK is returned (ATOMIC-STATE). |
 | Secure deletion | `Zeroize` / `ZeroizeOnDrop` on all secret types; explicit zeroize of DH intermediates | |
 | Rejection behavior | Typed `PrimitiveError` variants | InvalidPublicKey, SignatureInvalid, InvalidKemCiphertext, InvalidSecretKey (wrong ID), etc. |

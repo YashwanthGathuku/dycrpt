@@ -52,4 +52,4 @@ For an **independent** reviewer. This is not a verification proof.
 | §2.3 message types | `BraidMessage` |
 | §2.4 authenticator | `braid/auth.rs` |
 | §2.5 states / Send / Receive | `BraidScka` |
-| Encaps1 from header only | `src/primitives/mlkem_inc.rs` Encaps1(ρ‖H(ek)) → ct1; Encaps2(t̂) → ct2. Joined CT matches `ml-kem` Encrypt |
+| Encaps1 from header only | `src/primitives/mlkem_inc.rs` Encaps1(ρ‖H(ek)) → ct1; Encaps2(t̂) → ct2. Joined CT matches `ml-kem` Encrypt and NIST ACVP ML-KEM-1024 vectors |

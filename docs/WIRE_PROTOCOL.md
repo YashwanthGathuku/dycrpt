@@ -115,7 +115,7 @@ Associated Data for the AEAD always includes:
 An authenticated identifier for the combination of:
 
 - Curve (X25519)
-- PQ KEM (ML-KEM-768 recommended)
+- PQ KEM (ML-KEM-1024)
 - Hash / HKDF
 - AEAD
 - Protocol version family (PQXDH + Triple Ratchet)

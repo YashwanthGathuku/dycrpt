@@ -31,6 +31,6 @@
 
 ## High-level mitigations
 
-PQXDH + ratchet FS/PCS, AEAD, envelope AD binding, replay cache, MAX_SKIP, transactional storage, identity tracker, authenticated profiles, zeroization, FFI opacity, optional HE/hybrid profiles.
+PQXDH + ratchet FS/PCS, AEAD, envelope AD binding, first-message replay list, MAX_SKIP, transactional storage, identity tracker, authenticated profiles, zeroization, FFI opacity, optional HE/hybrid profiles.
 
 See `HARDENING.md` for residual risks.

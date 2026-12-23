@@ -10,7 +10,7 @@
 | Valid sender/receiver only | wrong-session decrypt fails |
 | `decrypt(tamper(c)) == failure` | `decrypt_tamper_fails_and_state_unchanged` |
 | `decrypt(c, wrong_session) == failure` | `decrypt_wrong_session_fails` |
-| `replay(c) != second_valid_application_message` | `replay_not_accepted_twice_by_cache` |
+| `replay(c) != second_valid_application_message` | `packet_duplication_second_delivery_refused` |
 | `identity_change != silent_success` | `identity_change_not_silent_success` |
 | `failed_decryption does_not_commit_ratchet_state` | `failed_decryption_does_not_commit_ratchet_state` |
 
@@ -19,7 +19,7 @@
 | Attack | Coverage |
 |--------|----------|
 | MITM | Fingerprint mismatch on substituted identity |
-| Replay / packet duplication | ReplayCache second insert = true |
+| Replay / packet duplication | Message key deleted on use; `InitiationLog` for first messages |
 | Packet modification | AEAD failure |
 | Packet truncation | AEAD / length failure |
 | Malformed serialization | Envelope parse reject |

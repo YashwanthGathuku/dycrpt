@@ -44,12 +44,12 @@ Classical implementation is **not** replaced. Both profiles coexist; suite selec
 | Metric | Classical | Hybrid (design target) |
 |--------|-----------|------------------------|
 | Handshake size | PQXDH (EC + KEM CT) | Same PQXDH |
-| Message header | 40 bytes (DH + pn + n) | + 8 bytes (epoch + n) |
-| State size | classical DR state | classical + SPQR root/chains/skipped |
+| Message header | 40 bytes (DH + pn + n) | + post-quantum counter and braid message; 171 instead of 124 bytes in total for a 32-byte text |
+| State size | classical DR state | classical + one SPQR chain per direction for the current and previous epoch, and skipped keys |
 | CPU / RAM | baseline | + ML-KEM ops on epoch advance; + hybrid KDF per message |
 | Bandwidth | baseline | modest header growth; braid chunks when full SCKA is active |
 | Healing | classical DH ratchet | classical + PQ epoch advance |
-| Message loss | MAX_SKIP | MAX_SKIP + SPQR epoch bounds |
+| Message loss | up to 20,000 in a row | the same, but a late message is lost once its epoch is gone |
 
 ## Vulnerable Message Set Tests (scenarios)
 

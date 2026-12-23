@@ -67,6 +67,8 @@ The following are **strictly forbidden** under any circumstances:
 
 **Enforcement:** Any contribution that violates this boundary will be rejected. All implementers must attest they have not inspected prohibited sources.
 
+**Open (2026-12-23):** this attestation has not been given for protocol version 3. See `PROTOCOL_V3_2026_12_23.md`.
+
 ## 3. Specification Retrieval Record (as of 2026-08-17)
 
 - PQXDH: Revision 3 (2023-05-24, last updated 2024-01-23)

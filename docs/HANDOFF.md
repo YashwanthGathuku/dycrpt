@@ -25,7 +25,7 @@ If a task needs libsignal as a reference, keep that adapter in a **separate AGPL
 
 Clean-room implementation of:
 
-- **PQXDH Rev 3** + real **ML-KEM-768** (`ml-kem` 0.3.2)
+- **PQXDH Rev 3** + real **ML-KEM-1024** (`ml-kem` 0.3.2)
 - **XEd25519** (same identity key as X25519)
 - **Classical Double Ratchet Rev 4**
 - Optional **header encryption** (`--features header-encrypt`)
@@ -51,12 +51,12 @@ Integrator API: `VoiceChatCryptoEngine` / `CryptoEngineApi`. App code must not i
 | `src/primitives/mlkem_inc.rs` | FIPS 203 Encaps1/Encaps2 (our lattice). CT matches official Encrypt in tests. **Unaudited.** |
 | `src/ratchet/mod.rs` | Classical DR. `checked_inc`. Skipped-key zeroize. Trial decrypt. |
 | `src/ratchet/triple/` | Hybrid MK = KDF_HYBRID(ec_mk, pq_mk). SPQR advances only when **both** have SCKA key. |
-| `src/ratchet/braid/` | Incremental Encaps1 on header, Encaps2 after ek+ack. Persist `VCBRAID3`. |
+| `src/ratchet/braid/` | Incremental Encaps1 on header, Encaps2 after ek+ack. Persist `VCBRAID4`. |
 | `src/ratchet/spqr/` | Epoch chains from SCKA secrets. |
 | `src/ratchet/header_encrypt/` | Optional HE. Counters are `checked_inc`. |
 | `src/session/sesame.rs` | **Not production.** `#[cfg(any(test, feature = "sesame"))]`. Retry uses hardcoded `[9u8; 32]`. |
 | `src/fingerprint/mod.rs` | Safety numbers + `TrustStore` (session ≠ user trust). |
-| `src/replay/mod.rs` | Bounded cache; durable serialize `VCREPL01`. |
+| `src/replay/mod.rs` | First messages, kept while their prekeys exist; durable serialize `VCFIRST1`. |
 | `src/ffi/` | C ABI. No SK/DH args. Handle exhaust fail-closed. |
 | `crypto-parity/` | Workspace member. 74 property scenarios. libsignal **NOT_LINKED**. |
 | `docs/` | Specs, audit packet, this handoff. |
@@ -110,7 +110,7 @@ Evidence log: [`TEST_EVIDENCE.md`](TEST_EVIDENCE.md). Scorecard: [`../crypto-par
 3. `PROFILE_PREFERENCE = [ClassicalV1]`. `default = ["std"]`.
 4. HE / SPQR / Braid epoch counters: `checked_add` → `LimitExceeded`. RS chunk indices still wrap (field indices, not ratchet counters).
 5. `TrustStore` persisted separately. Session existence ≠ acknowledged identity. `remote_identity_state`.
-6. Replay cache durable; keys bind conversation + device + version + header/ct prefix.
+6. First-message list durable. Later messages rely on the ratchet deleting each key.
 7. Sesame unexported unless `feature = "sesame"` or tests.
 8. Session IDs: 128-bit CSPRNG (`fill_random`).
 9. FFI handle/size bounds fail closed.
@@ -148,7 +148,7 @@ Touched PQXDH: consider `cargo test --lib ten_thousand` (slow).
 
 ## Honest status line (use this)
 
-> VoiceChat Crypto is a substantial clean-room engine: real PQXDH, classical Double Ratchet, XEd25519, ML-KEM-768, plus experimental SPQR/Braid/Triple. ClassicalV1 is approaching experimental app integration quality. It is **not** production-ready: no independent audit, no physical device interop, Hybrid unaudited, Sesame disabled, libsignal differential not linked.
+> VoiceChat Crypto is a substantial clean-room engine: real PQXDH, classical Double Ratchet, XEd25519, ML-KEM-1024, plus experimental SPQR/Braid/Triple. ClassicalV1 is approaching experimental app integration quality. It is **not** production-ready: no independent audit, no physical device interop, Hybrid unaudited, Sesame disabled, libsignal differential not linked.
 
 ---
 

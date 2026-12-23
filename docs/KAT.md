@@ -33,6 +33,8 @@ Wycheproof files are unmodified under `testdata/kat/`. Provenance is in `testdat
 
 External vectors executed: **881** (866 Wycheproof + 15 RFC checks). Gate 2 asks for at least 100. That bar is met.
 
+Added 2026-12-23: `kat_acvp_mlkem1024`, 70 NIST ACVP cases for ML-KEM-1024 (key generation, encapsulation, decapsulation, key checks). See `testdata/kat/README.md`.
+
 ## How a vector is judged
 
 **X25519.** `X25519Secret::diffie_hellman` is the raw RFC function (scalar clamping is inside dalek, as RFC 7748 requires). `X25519Public::from_bytes` rejects the all-zero encoding.
@@ -50,7 +52,6 @@ External vectors executed: **881** (866 Wycheproof + 15 RFC checks). Gate 2 asks
 |---|---|
 | RFC 7748 X448 (§5.2 and §6.2) | This crate has no X448. v1 Gate 2, as written in `docs/dycrpt-v1-scope-and-comparison.md`, asks for the X25519 vectors. |
 | RFC 5869 A.4–A.7 (HKDF-SHA1) | This crate has no HKDF-SHA1. The v1 gate asks for the HKDF-SHA256 cases. |
-| NIST ACVP ML-KEM-768 | Stays out until `hybrid` is ungated. `docs/V1_SCOPE.md` keeps hybrid off the default build. |
 
 Calling this “the whole of RFC 7748 and RFC 5869” would be false. It is every X25519 vector in RFC 7748 and every HKDF-SHA256 vector in RFC 5869, plus the Wycheproof X25519 and HMAC-SHA256/SHA512 files.
 

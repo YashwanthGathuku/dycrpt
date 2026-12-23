@@ -12,6 +12,7 @@ Spec: public Double Ratchet Rev 4 algorithms (RatchetEncrypt/Decrypt, DHRatchet,
 | State variables | `DoubleRatchetState` |
 | HEADER / CONCAT | `Header`, `concat_ad` |
 | MAX_SKIP | `DEFAULT_MAX_SKIP` + reject path |
+| Skipped keys | `skipped.rs`, shared with header encryption |
 | Transactional decrypt | trial clone; commit only on AEAD success |
 
 Tests: sequential, bidirectional, reorder, MAX_SKIP, tamper non-commit, serialize/reload (`DOUBLE_RATCHET_IMPLEMENTATION.md`).

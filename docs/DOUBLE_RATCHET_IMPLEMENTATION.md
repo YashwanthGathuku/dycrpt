@@ -16,11 +16,11 @@
 | HEADER / CONCAT | `Header` + `concat_ad` |
 | RatchetEncrypt | `DoubleRatchetState::encrypt` |
 | RatchetDecrypt | `DoubleRatchetState::decrypt` (transactional) |
-| TrySkippedMessageKeys | `try_skipped_message_keys` |
-| SkipMessageKeys | `skip_message_keys` with hard `max_skip` |
+| TrySkippedMessageKeys | `SkippedKeys` in `src/ratchet/skipped.rs` |
+| SkipMessageKeys | `skip_message_keys`, at most `max_skip` steps |
 | DHRatchet | `dh_ratchet` |
 | RatchetInitAlice / InitBob | `init_alice` / `init_bob` |
-| MAX_SKIP | `DEFAULT_MAX_SKIP = 1000`, configurable per state |
+| MAX_SKIP | `DEFAULT_MAX_SKIP = 20_000` steps, configurable per state |
 
 ## Required Invariants Enforced
 
@@ -28,7 +28,7 @@
   Implemented by speculative trial state; only committed after AEAD success.
 
 - **Bounded skip**  
-  `skip_message_keys` rejects any `until` that would exceed `max_skip` steps or stored keys. Protects against CPU / memory / skipped-key explosion.
+  `skip_message_keys` rejects any `until` more than `max_skip` steps away. At most 1,000 keys are stored, and each is deleted after 2,000 further received messages (§8.4). A message that fails authentication stores and deletes nothing.
 
 - **Forward secrecy**  
   After a message key is used it is deleted from `MKSKIPPED` (or never stored). Structural test confirms old ciphertexts become undecryptable.

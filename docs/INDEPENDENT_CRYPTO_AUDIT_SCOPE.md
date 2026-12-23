@@ -29,8 +29,8 @@ Primary production path:
 - AES-256-GCM message protection
 - X25519 contributory checks
 - XEdDSA/XEd25519 signature implementation used by prekeys
-- ML-KEM-768 use inside PQXDH
-- replay cache and initiation replay domain
+- ML-KEM-1024 use inside PQXDH
+- first-message replay list (`src/replay/`) and its prekey rotation rule
 - identity/safety-number lifecycle
 - prekey rotation, retention and one-time consumption
 - engine persistence/rollback/poisoning semantics

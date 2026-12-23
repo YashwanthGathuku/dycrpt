@@ -29,7 +29,7 @@ We do **not** require identical ciphertext or identical serialization. Migration
 | **Out-of-order** | PASS | **PASS** | Skipped message keys within `MAX_SKIP`; reorder tests (e.g. 1,3,2). |
 | **Dropped messages** | PASS | **PASS** | Receiver advances past gaps within bound; excess gap → fail-closed. |
 | **Tamper rejection** | PASS | **PASS+** | AEAD failure **and** persistent ratchet state unchanged (transactional / trial state). Stronger documentation of non-commit on failure. |
-| **Replay rejection** | PASS | **PASS** | `ReplayCache` rejects duplicate (conversation, device, message) keys; application event not accepted twice. |
+| **Replay rejection** | PASS | **PASS** | The key of an accepted message is deleted, so a duplicate finds none. Repeated first messages are refused by `InitiationLog`. |
 | **Restart persistence** | PASS | **PASS** | Ratchet serialize/deserialize; transactional storage commit model; session continues after reload tests. |
 | **Prekey depletion** | PASS | **PASS** | One-time prekey explicit types; consumption removes OPK; depletion forces last-resort / replenish path; at-most-once modeled in TLA+ + tests. |
 | **Identity replacement** | PASS | **PASS+** | `IDENTITY_CHANGED`; no silent trust; phone-number reauth must not auto-ack. SIM-swap style tests. Explicit ack-only recovery. |

@@ -13,7 +13,7 @@ No AGPL/GPL/LGPL runtime dependency is present.
 
 | Component | Purpose | License | Runtime? | Acceptable? |
 | --------- | ------- | ------- | -------- | ----------- |
-| `ml-kem` 0.3.2 | FIPS 203 ML-KEM-768 | Apache-2.0 OR MIT | Yes | **Yes** |
+| `ml-kem` 0.3.2 | FIPS 203 ML-KEM-1024 | Apache-2.0 OR MIT | Yes | **Yes** |
 | `x25519-dalek` 2.0.0 | X25519 (RFC 7748) | BSD-3-Clause | Yes | **Yes** |
 | `curve25519-dalek` 4.1.1 | Edwards ops for XEd25519 | BSD-3-Clause | Yes | **Yes** |
 | `ed25519-dalek` 2.1.0 | Ed25519 helper (non-PQXDH) | BSD-3-Clause | Yes | **Yes** |

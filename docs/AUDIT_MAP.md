@@ -32,7 +32,7 @@
 | Classical DR encrypt/decrypt | `ratchet/mod.rs` | Round-trip; A1…A4 style; bidirectional | `RatchetState.tla` transitions |
 | Tamper → fail + no state commit | `ratchet/` decrypt trial | `tamper_message_leaves_state_unchanged`; adversarial | `NoCommitOnFailure` |
 | Bounded skip | `ratchet/` MAX_SKIP | Extreme N rejected | Counters / skip bounds (approx) |
-| Replay ≠ second accept | `replay/`, `engine/` | ReplayCache tests; matrix | `ReplayAndIdentity.tla` **NoDuplicateAccept** |
+| Replay ≠ second accept | `ratchet/`, `replay/`, `engine/` | `tests/lifetime.rs`; `replay/` tests; matrix | `ReplayAndIdentity.tla` **NoDuplicateAccept** |
 | Identity change not silent | `fingerprint/`, `engine/` | SIM-swap style; ack-only | `NoSilentIdentitySuccess` |
 | Safety fingerprint symmetry | `fingerprint/` | `fingerprint_is_symmetric` | — |
 | Envelope conversation/device binding | `envelope/` | AD differs on conv/device change | — |

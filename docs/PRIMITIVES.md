@@ -20,7 +20,7 @@
 | X25519 | `x25519-dalek` | 2.0.1 | BSD-3-Clause | Diffie-Hellman (RFC 7748). `static_secrets` + `zeroize` |
 | Curve ops / XEdDSA support | `curve25519-dalek` | 4.1 | BSD-3-Clause | Underlying field/group arithmetic; used for XEdDSA key conversion per public XEdDSA spec |
 | Signatures (EdDSA / XEdDSA) | `ed25519-dalek` | 2.1 | BSD-3-Clause | Ed25519; XEdDSA constructed on top using public specification + dalek primitives |
-| ML-KEM (FIPS 203) | `ml-kem` | 0.3.2 | Apache-2.0 OR MIT | Pure-Rust FIPS 203 ML-KEM-768 (linked; not a test double) |
+| ML-KEM (FIPS 203) | `ml-kem` | 0.3.2 | Apache-2.0 OR MIT | Pure-Rust FIPS 203 ML-KEM-1024 (linked; not a test double) |
 | HKDF | `hkdf` | 0.12 | Apache-2.0 OR MIT | RFC 5869 |
 | HMAC | `hmac` | 0.12 | Apache-2.0 OR MIT | RFC 2104 |
 | SHA-256 / SHA-512 | `sha2` | 0.10 | Apache-2.0 OR MIT | FIPS 180-4 |
@@ -42,7 +42,7 @@ VoiceChat/DR/v1/Root
 VoiceChat/DR/v1/Chain
 VoiceChat/DR/v1/Message
 VoiceChat/DR/v1/Header
-VoiceChat/SPQR/v1/Epoch
+VoiceChat/SPQR/v2/Epoch
 VoiceChat/Triple/v1/Hybrid
 VoiceChat/Attachment/v1
 VoiceChat/Voice/v1
@@ -78,7 +78,7 @@ Fuzz targets exist for every untrusted decoding path (public keys, ciphertexts, 
 ## Profile Choice
 
 - **Classical:** X25519
-- **Post-quantum KEM:** ML-KEM-768 (NIST security category 3)
+- **Post-quantum KEM:** ML-KEM-1024 (NIST security category 5)
 - **Hash / KDF:** SHA-256 / HKDF-SHA256 (primary); SHA-512 available where specs require
 - **AEAD:** AES-256-GCM (primary); ChaCha20-Poly1305 available as alternative suite
 
@@ -86,4 +86,4 @@ This matches the current Signal PQXDH + Triple Ratchet recommendations while rem
 
 ## Next
 
-Primitive wrappers now include real ML-KEM-768. Protocol layers sit on top of that wrapper. Independent audit of `ml-kem` is still outstanding.
+Primitive wrappers now include real ML-KEM-1024. Protocol layers sit on top of that wrapper. Independent audit of `ml-kem` is still outstanding.

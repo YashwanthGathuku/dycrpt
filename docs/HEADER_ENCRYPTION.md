@@ -48,7 +48,7 @@ Message headers contain the ratchet public key and counters (PN, N). Encrypting 
 
 **Delta vs classical:** +128 bytes of secret key material per session, plus the change that `MKSKIPPED` is indexed by `(header_key_bytes, n)` instead of `(ratchet_public_key, n)`.
 
-Each skipped-key entry grows from ~36 bytes of index to ~36 bytes (32-byte HK + 4-byte n). Under `MAX_SKIP = 1000` this is a measurable but bounded increase.
+Each skipped-key entry grows from ~36 bytes of index to ~36 bytes (32-byte HK + 4-byte n). With at most 1,000 stored keys this is a measurable but bounded increase.
 
 Serialization / crash-recovery surface grows proportionally: four extra optional 32-byte fields and a different map key type must be written, versioned, and zeroized.
 

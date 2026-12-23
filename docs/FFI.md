@@ -23,10 +23,10 @@ Kotlin  (Android)          Swift  (iOS)
 | Operation | C symbol | Notes |
 | --------- | -------- | ----- |
 | createEngine | `vc_engine_create` | Identity + prekeys; 32-byte public identity only |
-| generateBundle | `vc_generate_bundle` | Public prekey bundle (`VCBUNDL1`) |
-| establishOutbound | `vc_establish_outbound` | PQXDH Alice path; returns session id + `VCINIT01` packet |
+| generateBundle | `vc_generate_bundle` | Public prekey bundle (`VCBUNDL2`) |
+| establishOutbound | `vc_establish_outbound` | PQXDH Alice path; returns session id + `VCINIT02` packet |
 | processInbound | `vc_process_inbound` | PQXDH Bob path; first plaintext out |
-| encrypt | `vc_encrypt` | Sealed blob (`VCSEAL01`) |
+| encrypt | `vc_encrypt` | Sealed blob (`VCSEAL02`) |
 | decrypt | `vc_decrypt` | State unchanged on auth failure |
 | fingerprint | `vc_fingerprint` | Binary + numeric; public keys only |
 | deleteSession | `vc_delete_session` | Drops one session inside the engine |
