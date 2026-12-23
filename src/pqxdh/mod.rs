@@ -264,6 +264,58 @@ mod tests {
         ));
     }
 
+    /// X25519 ignores the top bit, so both forms of a key give one secret.
+    #[test]
+    fn both_sides_refuse_a_key_in_disguise() {
+        let disguise = |key: X25519Public| {
+            let mut bytes = key.to_bytes();
+            bytes[31] ^= 0x80;
+            X25519Public::from_bytes(bytes).unwrap()
+        };
+        let alice_ik = IdentityKeyPair::generate().unwrap();
+        let bob_ik = IdentityKeyPair::generate().unwrap();
+        let mut store = PrekeyStore::new(&bob_ik).unwrap();
+        let good = store.public_bundle(&bob_ik).unwrap();
+        let alice = alice_initiate(&alice_ik, &good).unwrap();
+        let pq_public = store.last_resort_pq.public().unwrap();
+        let bob_mat = BobPrivateMaterial {
+            identity: &bob_ik,
+            signed_prekey: &store.signed,
+            one_time_ec: None,
+            pq_secret: &store.last_resort_pq.secret,
+            pq_public: &pq_public,
+            pq_prekey_id: good.pq_prekey_id,
+        };
+        let receive = |identity: &X25519Public, ephemeral: &X25519Public| {
+            bob_process(&bob_mat, identity, ephemeral, &alice.kem_ciphertext, None)
+        };
+        let (identity, ephemeral) = (alice_ik.public(), alice.ephemeral_public);
+        receive(&identity, &ephemeral).unwrap();
+        for (identity, ephemeral) in [
+            (disguise(identity), ephemeral),
+            (identity, disguise(ephemeral)),
+        ] {
+            assert!(matches!(
+                receive(&identity, &ephemeral),
+                Err(PrimitiveError::InvalidPublicKey)
+            ));
+        }
+
+        let mut signed = good.clone();
+        signed.signed_prekey = disguise(signed.signed_prekey);
+        signed.signed_prekey_sig = bob_ik.sign(&encode_ec(&signed.signed_prekey)).unwrap();
+        store.replenish(&bob_ik, 1, 0).unwrap();
+        let mut one_time = store.public_bundle(&bob_ik).unwrap();
+        let (id, key) = one_time.one_time_ec.unwrap();
+        one_time.one_time_ec = Some((id, disguise(key)));
+        for bundle in [signed, one_time] {
+            assert!(matches!(
+                alice_initiate(&alice_ik, &bundle),
+                Err(PrimitiveError::InvalidPublicKey)
+            ));
+        }
+    }
+
     #[test]
     fn modified_signed_prekey_sig_fails() {
         let bob_ik = IdentityKeyPair::generate().unwrap();

@@ -246,6 +246,10 @@ fn an_old_first_message_never_opens_again() {
         chat.say(0);
     }
     let bob = &chat.ends[1];
+    for _ in 0..260 {
+        let later = reusable_initiation(bob);
+        bob.process_inbound_session(&later, b"chat", b"").unwrap();
+    }
     for reload in [false, true] {
         if reload {
             bob.simulate_crash_reload().unwrap();

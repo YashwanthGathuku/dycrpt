@@ -253,6 +253,27 @@ fn a_full_first_message_list_waits_for_new_prekeys() {
     }
 }
 
+/// A second message with the same KEM ciphertext is a repeat, whatever else in
+/// it looks different.
+#[test]
+fn a_reused_kem_ciphertext_is_a_replay() {
+    let alice = VoiceChatCryptoEngine::initialize_device(cfg()).unwrap();
+    let bob = VoiceChatCryptoEngine::initialize_device(cfg()).unwrap();
+    let bundle = bob.generate_public_prekey_bundle(0).unwrap();
+    let (_, message) = alice
+        .establish_outbound_session(&bundle, b"conv", b"hello", b"ad")
+        .unwrap();
+    let mut seen = VoiceChatCryptoEngine::initiation_record(&message, b"conv", true);
+    seen.whole = [0xee; 32];
+    bob.initiations.lock().unwrap().insert(seen).unwrap();
+    assert_eq!(
+        bob.process_inbound_session(&message, b"conv", b"ad")
+            .unwrap_err(),
+        CryptoError::Replay
+    );
+    assert!(bob.sessions.read().unwrap().is_empty());
+}
+
 #[test]
 fn modified_initiation_reusing_live_session_tag_is_not_replay() {
     let alice = VoiceChatCryptoEngine::initialize_device(cfg()).unwrap();
