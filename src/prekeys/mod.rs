@@ -187,7 +187,7 @@ impl PublicPrekeyBundle {
 
     /// Public-only encoding for the network / FFI. No secrets.
     pub fn encode(&self) -> Vec<u8> {
-        let mut o = b"VCBUNDL1".to_vec();
+        let mut o = b"VCBUNDL2".to_vec();
         o.extend_from_slice(&self.identity_key.to_bytes());
         o.extend_from_slice(&self.signed_prekey_id.to_le_bytes());
         o.extend_from_slice(&self.signed_prekey.to_bytes());
@@ -214,7 +214,7 @@ impl PublicPrekeyBundle {
         if data.len() < 8 + 32 + 4 + 32 + 64 + 1 + 4 + 2 + 64 + 1 {
             return Err(PrimitiveError::InvalidLength);
         }
-        if &data[0..8] != b"VCBUNDL1" {
+        if &data[0..8] != b"VCBUNDL2" {
             return Err(PrimitiveError::InvalidLength);
         }
         let mut i = 8;
@@ -549,7 +549,7 @@ impl PrekeyStore {
     /// Persist the store (includes remaining/retained private prekeys).
     /// Caller must protect this blob at rest.
     pub fn serialize(&self) -> Vec<u8> {
-        let mut out = b"VCPREK02".to_vec();
+        let mut out = b"VCPREK03".to_vec();
         write_signed(&mut out, &self.signed);
         write_last_resort(&mut out, &self.last_resort_pq);
         out.extend_from_slice(&self.next_ec.to_le_bytes());
@@ -578,15 +578,10 @@ impl PrekeyStore {
         out
     }
 
-    /// Restore v2 state. V1 blobs are accepted for migration with empty retained sets.
+    /// Restore stored prekeys. Versions 1 and 2 held ML-KEM-768 seeds, which
+    /// have the same length but would become different ML-KEM-1024 keys.
     pub fn deserialize(data: &[u8]) -> Result<Self, PrimitiveError> {
-        if data.len() < 8 {
-            return Err(PrimitiveError::InvalidLength);
-        }
-        if &data[..8] == b"VCPREK01" {
-            return Self::deserialize_v1(data);
-        }
-        if &data[..8] != b"VCPREK02" {
+        if data.len() < 8 || &data[..8] != b"VCPREK03" {
             return Err(PrimitiveError::InvalidLength);
         }
         let mut i = 8;
@@ -661,86 +656,6 @@ impl PrekeyStore {
         if i != data.len() {
             return Err(PrimitiveError::InvalidLength);
         }
-        validate_next_ids(
-            next_ec,
-            next_pq,
-            &signed,
-            &previous_signed,
-            &one_time_ec,
-            &last_resort_pq,
-            &previous_last_resort_pq,
-            &one_time_pq,
-        )?;
-        Ok(Self {
-            signed,
-            last_resort_pq,
-            previous_signed,
-            previous_last_resort_pq,
-            one_time_ec,
-            one_time_pq,
-            next_ec,
-            next_pq,
-        })
-    }
-
-    fn deserialize_v1(data: &[u8]) -> Result<Self, PrimitiveError> {
-        if data.len() < 8 + 4 + 32 + 64 + 4 + 64 + 64 + 8 + 8 {
-            return Err(PrimitiveError::InvalidLength);
-        }
-        let mut i = 8;
-        let signed = read_signed(data, &mut i)?;
-        let last_resort_pq = read_last_resort(data, &mut i)?;
-        let next_ec = read_u32(data, &mut i)?;
-        let next_pq = read_u32(data, &mut i)?;
-        let ec_n = read_count(data, &mut i, MAX_STORED_PREKEYS)?;
-        let mut one_time_ec = HashMap::new();
-        for _ in 0..ec_n {
-            let id = read_u32(data, &mut i)?;
-            let mut sec = [0u8; 32];
-            sec.copy_from_slice(take(data, &mut i, 32)?);
-            if one_time_ec
-                .insert(
-                    id,
-                    OneTimeEcPrekey {
-                        id,
-                        secret: X25519Secret::from_bytes(sec),
-                    },
-                )
-                .is_some()
-            {
-                return Err(PrimitiveError::InvalidLength);
-            }
-        }
-        let pq_n = read_count(data, &mut i, MAX_STORED_PREKEYS)?;
-        let mut one_time_pq = HashMap::new();
-        for _ in 0..pq_n {
-            let id = read_u32(data, &mut i)?;
-            if id == last_resort_pq.id {
-                return Err(PrimitiveError::InvalidLength);
-            }
-            let mut seed = [0u8; 64];
-            seed.copy_from_slice(take(data, &mut i, 64)?);
-            let mut sig = [0u8; 64];
-            sig.copy_from_slice(take(data, &mut i, 64)?);
-            if one_time_pq
-                .insert(
-                    id,
-                    OneTimePqPrekey {
-                        id,
-                        secret: MlKemSecret::from_seed_bytes(seed),
-                        signature: sig,
-                    },
-                )
-                .is_some()
-            {
-                return Err(PrimitiveError::InvalidLength);
-            }
-        }
-        if i != data.len() {
-            return Err(PrimitiveError::InvalidLength);
-        }
-        let previous_signed = HashMap::new();
-        let previous_last_resort_pq = HashMap::new();
         validate_next_ids(
             next_ec,
             next_pq,

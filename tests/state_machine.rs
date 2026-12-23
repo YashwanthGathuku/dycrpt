@@ -7,7 +7,6 @@ use voicechat_crypto::policy::{enforce_profile, CryptoProfile};
 use voicechat_crypto::prekeys::{IdentityKeyPair, PrekeyStore};
 use voicechat_crypto::primitives::x25519::X25519Secret;
 use voicechat_crypto::ratchet::{DoubleRatchetState, DEFAULT_MAX_SKIP};
-use voicechat_crypto::replay::{ReplayCache, ReplayKey};
 
 #[test]
 fn opk_at_most_once() {
@@ -38,14 +37,16 @@ fn invalid_auth_does_not_commit() {
 
 #[test]
 fn replay_second_accept_impossible() {
-    let mut cache = ReplayCache::new(16);
-    let k = ReplayKey {
-        conversation_id: b"c".to_vec(),
-        sender_device_id: b"d".to_vec(),
-        message_id: b"m1".to_vec(),
-    };
-    assert!(!cache.check_and_insert(k.clone()).unwrap());
-    assert!(cache.check_and_insert(k).unwrap());
+    let sk = [3u8; 32];
+    let bob_dh = X25519Secret::generate().unwrap();
+    let mut alice =
+        DoubleRatchetState::init_alice(&sk, &bob_dh.public_key(), DEFAULT_MAX_SKIP).unwrap();
+    let mut bob = DoubleRatchetState::init_bob(&sk, bob_dh, DEFAULT_MAX_SKIP);
+    let (h, c) = alice.encrypt(b"once", b"ad").unwrap();
+    bob.decrypt(&h, &c, b"ad").unwrap();
+    assert!(bob.decrypt(&h, &c, b"ad").is_err());
+    let mut reloaded = DoubleRatchetState::deserialize(&bob.serialize(), DEFAULT_MAX_SKIP).unwrap();
+    assert!(reloaded.decrypt(&h, &c, b"ad").is_err());
 }
 
 #[test]

@@ -46,6 +46,11 @@ pub fn alice_initiate(
     bob_bundle: &PublicPrekeyBundle,
 ) -> Result<AliceInitiation, PrimitiveError> {
     bob_bundle.validate()?;
+    bob_bundle.identity_key.require_canonical()?;
+    bob_bundle.signed_prekey.require_canonical()?;
+    if let Some((_, key)) = &bob_bundle.one_time_ec {
+        key.require_canonical()?;
+    }
 
     let eka = X25519Secret::generate()?;
     let pq_pk = MlKemPublic::from_bytes(&bob_bundle.pq_prekey_public)?;
@@ -107,6 +112,8 @@ pub fn bob_process(
     kem_ct: &[u8],
     used_ec_opk_id: Option<EcPrekeyId>,
 ) -> Result<PqxdhSharedSecret, PrimitiveError> {
+    alice_ik.require_canonical()?;
+    alice_ek.require_canonical()?;
     let ct = MlKemCiphertext::from_bytes(kem_ct)?;
     let ss = Zeroizing::new(bob.pq_secret.decapsulate(&ct)?);
 
@@ -360,7 +367,9 @@ mod tests {
         store.replenish(&bob_ik, 1, 0).unwrap();
         let bundle = store.public_bundle(&bob_ik).unwrap();
         let alice = alice_initiate(&alice_ik, &bundle).unwrap();
-        let used = alice.used_ec_opk_id.expect("alice used the one-time EC prekey");
+        let used = alice
+            .used_ec_opk_id
+            .expect("alice used the one-time EC prekey");
         let opk = store.consume_ec(used).unwrap();
         let pq_public = store.last_resort_pq.public().unwrap();
         let bob_mat = BobPrivateMaterial {

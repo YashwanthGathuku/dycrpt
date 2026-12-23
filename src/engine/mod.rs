@@ -29,7 +29,7 @@ use crate::ratchet::header_encrypt::HeaderEncryptState;
 #[cfg(feature = "hybrid")]
 use crate::ratchet::triple::TripleRatchetState;
 use crate::ratchet::{DoubleRatchetState, Header, DEFAULT_MAX_SKIP};
-use crate::replay::{ReplayCache, ReplayKey, DEFAULT_REPLAY_CACHE_SIZE};
+use crate::replay::{InitiationLog, Record};
 use crate::storage::monotonic::{MemoryCounter, MonotonicCounter};
 use crate::storage::{MemoryStorage, RollbackGuard, StateBlob, StorageEpoch, TransactionalStorage};
 #[cfg(feature = "header-encrypt")]
@@ -253,6 +253,7 @@ impl From<PrimitiveError> for CryptoError {
         match e {
             PrimitiveError::Internal => CryptoError::Internal,
             PrimitiveError::LimitExceeded => CryptoError::LimitExceeded,
+            PrimitiveError::KeyUsed => CryptoError::Replay,
             PrimitiveError::InvalidLength | PrimitiveError::InvalidPublicKey => {
                 CryptoError::InvalidArgument
             }
@@ -519,9 +520,7 @@ impl LiveRatchet {
             LiveRatchet::HeaderEncrypt(r) => r.encrypt(plaintext, ad).map_err(CryptoError::from),
             #[cfg(feature = "hybrid")]
             LiveRatchet::Hybrid(r) => {
-                let mut trial = r.clone_for_trial();
-                let (h, ct) = trial.encrypt(plaintext, ad).map_err(CryptoError::from)?;
-                *r = trial;
+                let (h, ct) = r.encrypt(plaintext, ad).map_err(CryptoError::from)?;
                 Ok((h.encode(), ct))
             }
         }
@@ -849,7 +848,7 @@ struct ReloadSnapshot {
     identity: IdentityKeyPair,
     prekeys: PrekeyStore,
     sessions: HashMap<SessionId, LiveSession>,
-    replay: ReplayCache,
+    initiations: InitiationLog,
     trust: TrustStore,
     peer_identities: PeerIdentityStore,
 }
@@ -873,12 +872,12 @@ fn stage_reload_snapshot(
         .public_bundle(&identity)
         .and_then(|bundle| bundle.validate())
         .map_err(|_| CryptoError::Storage)?;
-    let replay = match storage
+    let initiations = match storage
         .get(VoiceChatCryptoEngine::KEY_REPLAY)
         .map_err(|_| CryptoError::Storage)?
     {
-        Some(blob) => ReplayCache::deserialize(&blob.0).map_err(|_| CryptoError::Storage)?,
-        None => ReplayCache::new(DEFAULT_REPLAY_CACHE_SIZE),
+        Some(blob) => InitiationLog::deserialize(&blob.0).map_err(|_| CryptoError::Storage)?,
+        None => InitiationLog::default(),
     };
     let trust = match storage
         .get(VoiceChatCryptoEngine::KEY_TRUST)
@@ -916,24 +915,10 @@ fn stage_reload_snapshot(
         identity,
         prekeys,
         sessions,
-        replay,
+        initiations,
         trust,
         peer_identities,
     })
-}
-
-struct ReplayState {
-    cache: ReplayCache,
-    pending: HashSet<ReplayKey>,
-}
-
-impl ReplayState {
-    fn new(cache: ReplayCache) -> Self {
-        Self {
-            cache,
-            pending: HashSet::new(),
-        }
-    }
 }
 
 struct PersistenceState {
@@ -952,7 +937,7 @@ pub struct VoiceChatCryptoEngine {
     profile: CryptoProfile,
     prekeys: Mutex<PrekeyStore>,
     sessions: RwLock<HashMap<SessionId, Arc<SessionEntry>>>,
-    replay: Mutex<ReplayState>,
+    initiations: Mutex<InitiationLog>,
     trust: Mutex<TrustStore>,
     peer_identities: Mutex<PeerIdentityStore>,
     persistence: Mutex<PersistenceState>,
@@ -1002,9 +987,7 @@ impl VoiceChatCryptoEngine {
             profile: config.profile,
             prekeys: Mutex::new(prekeys),
             sessions: RwLock::new(HashMap::new()),
-            replay: Mutex::new(ReplayState::new(ReplayCache::new(
-                DEFAULT_REPLAY_CACHE_SIZE,
-            ))),
+            initiations: Mutex::new(InitiationLog::default()),
             trust: Mutex::new(TrustStore::new()),
             peer_identities: Mutex::new(PeerIdentityStore::new()),
             persistence: Mutex::new(PersistenceState {
@@ -1060,7 +1043,7 @@ impl VoiceChatCryptoEngine {
             profile: config.profile,
             prekeys: Mutex::new(snapshot.prekeys),
             sessions: RwLock::new(sessions),
-            replay: Mutex::new(ReplayState::new(snapshot.replay)),
+            initiations: Mutex::new(snapshot.initiations),
             trust: Mutex::new(snapshot.trust),
             peer_identities: Mutex::new(snapshot.peer_identities),
             persistence: Mutex::new(PersistenceState {
@@ -1172,14 +1155,14 @@ impl VoiceChatCryptoEngine {
 
     fn persist_device_state(&self) -> Result<(), CryptoError> {
         let prekeys = self.mutex(&self.prekeys)?.serialize();
-        let replay = self.mutex(&self.replay)?.cache.serialize();
+        let initiations = self.mutex(&self.initiations)?.serialize();
         let trust = self.mutex(&self.trust)?.serialize();
         let peers = self.mutex(&self.peer_identities)?.serialize();
         self.commit_changes(
             &[
                 (Self::KEY_IDENTITY.to_vec(), self.identity.serialize()),
                 (Self::KEY_PREKEYS.to_vec(), prekeys),
-                (Self::KEY_REPLAY.to_vec(), replay),
+                (Self::KEY_REPLAY.to_vec(), initiations),
                 (Self::KEY_TRUST.to_vec(), trust),
                 (Self::KEY_PEER_IDENTITIES.to_vec(), peers),
                 (Self::KEY_DEVICE_CONFIG.to_vec(), self.persisted_config()),
@@ -1205,7 +1188,7 @@ impl VoiceChatCryptoEngine {
         session: &LiveSession,
     ) -> Result<(), CryptoError> {
         let prekeys = self.mutex(&self.prekeys)?.serialize();
-        let replay = self.mutex(&self.replay)?.cache.serialize();
+        let initiations = self.mutex(&self.initiations)?.serialize();
         let trust = self.mutex(&self.trust)?.serialize();
         let peers = self.mutex(&self.peer_identities)?.serialize();
         self.commit_changes(
@@ -1213,7 +1196,7 @@ impl VoiceChatCryptoEngine {
                 (Self::KEY_IDENTITY.to_vec(), self.identity.serialize()),
                 (Self::KEY_PREKEYS.to_vec(), prekeys),
                 (session_id.0.to_vec(), encode_session(session_id, session)),
-                (Self::KEY_REPLAY.to_vec(), replay),
+                (Self::KEY_REPLAY.to_vec(), initiations),
                 (Self::KEY_TRUST.to_vec(), trust),
                 (Self::KEY_PEER_IDENTITIES.to_vec(), peers),
                 (Self::KEY_DEVICE_CONFIG.to_vec(), self.persisted_config()),
@@ -1336,60 +1319,27 @@ impl VoiceChatCryptoEngine {
         Ok(out)
     }
 
-    fn replay_key(sess: &LiveSession, sealed: &SealedMessage) -> ReplayKey {
-        let version = sealed.protocol_version.to_le_bytes();
-        let profile = [sealed.profile.as_u8()];
-        let digest = sha256_parts(&[
-            b"VCREPLAY02",
-            &version,
-            &profile,
-            &sealed.session_tag.0,
-            &sealed.header,
-            &sealed.ciphertext,
-        ]);
-        ReplayKey {
-            conversation_id: sess.conversation.clone(),
-            sender_device_id: sess.remote_identity.to_bytes().to_vec(),
-            message_id: digest.to_vec(),
-        }
-    }
-
-    fn initiation_replay_key(message: &InitiationPacket, conversation: &[u8]) -> ReplayKey {
-        let version = message.protocol_version.to_le_bytes();
-        let profile = [message.profile.as_u8()];
-        let kem_len = (message.kem_ciphertext.len() as u64).to_le_bytes();
-        let spk = message.used_spk_id.to_le_bytes();
-        let opk_flag = [u8::from(message.used_ec_opk_id.is_some())];
-        let opk = message.used_ec_opk_id.unwrap_or(0).to_le_bytes();
+    fn initiation_record(message: &InitiationPacket, conversation: &[u8], open: bool) -> Record {
+        let packet = message.encode();
+        let conversation_len = (conversation.len() as u64).to_le_bytes();
+        let signed = message.used_spk_id.to_le_bytes();
         let pq = message.pq_prekey_id.to_le_bytes();
-        let first_version = message.first_message.protocol_version.to_le_bytes();
-        let first_profile = [message.first_message.profile.as_u8()];
-        let header_len = (message.first_message.header.len() as u64).to_le_bytes();
-        let ciphertext_len = (message.first_message.ciphertext.len() as u64).to_le_bytes();
-        let digest = sha256_parts(&[
-            b"VCINIT-REPLAY02",
-            &version,
-            &profile,
-            &message.sender_identity_public,
-            &message.sender_ephemeral_public,
-            &kem_len,
-            &message.kem_ciphertext,
-            &spk,
-            &opk_flag,
-            &opk,
-            &pq,
-            &first_version,
-            &first_profile,
-            &message.first_message.session_tag.0,
-            &header_len,
-            &message.first_message.header,
-            &ciphertext_len,
-            &message.first_message.ciphertext,
-        ]);
-        ReplayKey {
-            conversation_id: conversation.to_vec(),
-            sender_device_id: message.sender_identity_public.to_vec(),
-            message_id: digest.to_vec(),
+        Record {
+            whole: sha256_parts(&[
+                b"VoiceChat/First/v3/Whole",
+                &conversation_len,
+                conversation,
+                &packet,
+            ]),
+            kem: sha256_parts(&[
+                b"VoiceChat/First/v3/Kem",
+                &signed,
+                &pq,
+                &message.kem_ciphertext,
+            ]),
+            signed_prekey: message.used_spk_id,
+            pq_prekey: message.pq_prekey_id,
+            open,
         }
     }
 
@@ -1436,10 +1386,13 @@ impl VoiceChatCryptoEngine {
         Ok(())
     }
 
-    fn restore_replay_from(&self, bytes: &[u8]) -> Result<(), CryptoError> {
-        let restored = ReplayCache::deserialize(bytes).map_err(CryptoError::from)?;
-        *self.mutex(&self.replay)? = ReplayState::new(restored);
-        Ok(())
+    /// Returns the log as it was before.
+    fn close_unusable_initiations(&self) -> Result<InitiationLog, CryptoError> {
+        let prekeys = self.mutex(&self.prekeys)?;
+        let mut initiations = self.mutex(&self.initiations)?;
+        let before = initiations.clone();
+        initiations.close_unusable(&prekeys);
+        Ok(before)
     }
 
     fn establish_outbound_impl(
@@ -1583,17 +1536,21 @@ impl VoiceChatCryptoEngine {
             None => false,
         };
 
-        // Exact whole-initiation replays must be classified before admission
-        // checks that naturally become true after the first successful handshake
-        // (session-tag occupancy and session capacity). Otherwise a durable replay
-        // can be misreported as CryptoFailure/LimitExceeded after reload or OPK use.
-        let initiation_replay = Self::initiation_replay_key(message, conversation_context);
+        // Without a one-time prekey, the keys that open this message stay.
+        let reusable = message.used_ec_opk_id.is_none()
+            && self
+                .mutex(&self.prekeys)?
+                .is_last_resort_pq(message.pq_prekey_id);
+        let record = Self::initiation_record(message, conversation_context, reusable);
+        // An exact copy is a replay, also when its one-time key is gone or its
+        // session tag is in use, which would fail with a vaguer error below.
         {
-            let replay = self.mutex(&self.replay)?;
-            if replay.cache.contains(&initiation_replay)
-                || replay.pending.contains(&initiation_replay)
-            {
+            let initiations = self.mutex(&self.initiations)?;
+            if initiations.contains(&record.whole) {
                 return Err(CryptoError::Replay);
+            }
+            if reusable && !initiations.has_room() {
+                return Err(CryptoError::LimitExceeded);
             }
         }
         self.ensure_session_capacity()?;
@@ -1670,13 +1627,6 @@ impl VoiceChatCryptoEngine {
             pending_initiation: None,
         };
         Self::validate_sealed_for_session(&session, &message.first_message)?;
-        let message_replay = Self::replay_key(&session, &message.first_message);
-        {
-            let replay = self.mutex(&self.replay)?;
-            if replay.cache.contains(&message_replay) || replay.pending.contains(&message_replay) {
-                return Err(CryptoError::Replay);
-            }
-        }
         let ad = Self::bound_ad(&session, associated_data)?;
         let plaintext = session.ratchet.decrypt(
             &message.first_message.header,
@@ -1684,11 +1634,15 @@ impl VoiceChatCryptoEngine {
             &ad,
         )?;
 
+        if self.mutex(&self.initiations)?.contains_kem(&record.kem) {
+            return Err(CryptoError::Replay);
+        }
+
         // The first message authenticated. All mutable global state from here to
         // the durable commit is treated as one trial transaction and restored on
         // any local failure. A storage ambiguity still poisons the engine.
         let prekeys_before = self.mutex(&self.prekeys)?.serialize();
-        let replay_before = self.mutex(&self.replay)?.cache.serialize();
+        let initiations_before = self.mutex(&self.initiations)?.clone();
         let trust_before = self.mutex(&self.trust)?.clone();
         let peers_before = self.mutex(&self.peer_identities)?.clone();
 
@@ -1704,23 +1658,9 @@ impl VoiceChatCryptoEngine {
                         .map_err(CryptoError::from)?;
                 }
             }
-            {
-                let mut replay = self.mutex(&self.replay)?;
-                if replay
-                    .cache
-                    .check_and_insert(message_replay.clone())
-                    .map_err(CryptoError::from)?
-                {
-                    return Err(CryptoError::Replay);
-                }
-                if replay
-                    .cache
-                    .check_and_insert(initiation_replay.clone())
-                    .map_err(CryptoError::from)?
-                {
-                    return Err(CryptoError::Replay);
-                }
-            }
+            self.mutex(&self.initiations)?
+                .insert(record)
+                .map_err(CryptoError::from)?;
             if should_record_peer {
                 if let Some((peer_id, material)) = &peer {
                     self.mutex(&self.peer_identities)?
@@ -1736,7 +1676,7 @@ impl VoiceChatCryptoEngine {
         })();
         if let Err(e) = trial_result {
             let _ = self.restore_prekeys_from(&prekeys_before);
-            let _ = self.restore_replay_from(&replay_before);
+            *self.mutex(&self.initiations)? = initiations_before;
             *self.mutex(&self.trust)? = trust_before;
             *self.mutex(&self.peer_identities)? = peers_before;
             self.storage_poisoned.store(true, Ordering::Release);
@@ -1750,7 +1690,7 @@ impl VoiceChatCryptoEngine {
             .is_some()
         {
             let _ = self.restore_prekeys_from(&prekeys_before);
-            let _ = self.restore_replay_from(&replay_before);
+            *self.mutex(&self.initiations)? = initiations_before;
             *self.mutex(&self.trust)? = trust_before;
             *self.mutex(&self.peer_identities)? = peers_before;
             self.storage_poisoned.store(true, Ordering::Release);
@@ -1764,7 +1704,7 @@ impl VoiceChatCryptoEngine {
         if let Err(e) = persist_result {
             self.write_lock(&self.sessions)?.remove(&sid);
             let _ = self.restore_prekeys_from(&prekeys_before);
-            let _ = self.restore_replay_from(&replay_before);
+            *self.mutex(&self.initiations)? = initiations_before;
             *self.mutex(&self.trust)? = trust_before;
             *self.mutex(&self.peer_identities)? = peers_before;
             return Err(e);
@@ -1819,7 +1759,7 @@ impl VoiceChatCryptoEngine {
     fn commit_reload_snapshot(&self, snapshot: ReloadSnapshot) -> Result<(), CryptoError> {
         // Take every live-state lock before assigning any of them.
         let mut prekeys = self.mutex(&self.prekeys)?;
-        let mut replay = self.mutex(&self.replay)?;
+        let mut initiations = self.mutex(&self.initiations)?;
         let mut trust = self.mutex(&self.trust)?;
         let mut peers = self.mutex(&self.peer_identities)?;
         let mut sessions = self.write_lock(&self.sessions)?;
@@ -1827,12 +1767,12 @@ impl VoiceChatCryptoEngine {
             identity: _,
             prekeys: next_prekeys,
             sessions: next_sessions,
-            replay: next_replay,
+            initiations: next_initiations,
             trust: next_trust,
             peer_identities: next_peers,
         } = snapshot;
         *prekeys = next_prekeys;
-        *replay = ReplayState::new(next_replay);
+        *initiations = next_initiations;
         *trust = next_trust;
         *peers = next_peers;
         *sessions = next_sessions
@@ -1901,8 +1841,10 @@ impl CryptoEngineApi for VoiceChatCryptoEngine {
                 }
             }
         };
+        let initiations_before = self.close_unusable_initiations()?;
         if let Err(e) = self.persist_device_state() {
             let _ = self.restore_prekeys_from(&before);
+            *self.mutex(&self.initiations)? = initiations_before;
             return Err(e);
         }
         Ok(bundle)
@@ -1929,8 +1871,10 @@ impl CryptoEngineApi for VoiceChatCryptoEngine {
                 }
             }
         };
+        let initiations_before = self.close_unusable_initiations()?;
         if let Err(e) = self.persist_device_state() {
             let _ = self.restore_prekeys_from(&before);
+            *self.mutex(&self.initiations)? = initiations_before;
             return Err(e);
         }
         Ok(bundle)
@@ -2129,55 +2073,13 @@ impl CryptoEngineApi for VoiceChatCryptoEngine {
         let entry = self.session_entry(session_id)?;
         let mut session = self.mutex(&entry.inner)?;
         Self::validate_sealed_for_session(&session, sealed)?;
-        let rkey = Self::replay_key(&session, sealed);
-
-        {
-            let mut replay = self.mutex(&self.replay)?;
-            if replay.cache.contains(&rkey) || replay.pending.contains(&rkey) {
-                return Err(CryptoError::Replay);
-            }
-            replay.pending.insert(rkey.clone());
-        }
-
-        let decrypt_result = (|| {
-            let ad = Self::bound_ad(&session, associated_data)?;
-            session
-                .ratchet
-                .decrypt(&sealed.header, &sealed.ciphertext, &ad)
-        })();
-        let plaintext = match decrypt_result {
-            Ok(plaintext) => plaintext,
-            Err(e) => {
-                self.mutex(&self.replay)?.pending.remove(&rkey);
-                return Err(e);
-            }
-        };
+        let ad = Self::bound_ad(&session, associated_data)?;
+        // The ratchet refuses a repeated message by itself: its key is gone.
+        let plaintext = session
+            .ratchet
+            .decrypt(&sealed.header, &sealed.ciphertext, &ad)?;
         session.pending_initiation = None;
-        let session_blob = encode_session(session_id, &session);
-
-        // Replay finalization and persistence are serialized only for this short
-        // stage; expensive ratchet/AEAD work above remains per-session parallel.
-        let mut replay = self.mutex(&self.replay)?;
-        if !replay.pending.remove(&rkey) {
-            self.storage_poisoned.store(true, Ordering::Release);
-            return Err(CryptoError::Internal);
-        }
-        if replay
-            .cache
-            .check_and_insert(rkey)
-            .map_err(CryptoError::from)?
-        {
-            self.storage_poisoned.store(true, Ordering::Release);
-            return Err(CryptoError::Replay);
-        }
-        let replay_blob = replay.cache.serialize();
-        self.commit_changes(
-            &[
-                (session_id.0.to_vec(), session_blob),
-                (Self::KEY_REPLAY.to_vec(), replay_blob),
-            ],
-            &[],
-        )?;
+        self.persist_session_only(session_id, &session)?;
         Ok(plaintext)
     }
 

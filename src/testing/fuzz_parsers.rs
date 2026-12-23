@@ -47,6 +47,5 @@ fn empty_and_boundary_inputs() {
     walk(&[0xff; 1]);
     walk(&[0xff; 40]);
     walk(&[0xff; 48]);
-    walk(&[0xff; 1184]);
-    walk(&[0xff; 1088]);
+    walk(&[0xff; 1568]);
 }

@@ -1,5 +1,6 @@
 //! X25519 Diffie-Hellman (RFC 7748) wrapper.
 
+use curve25519_dalek::montgomery::MontgomeryPoint;
 use x25519_dalek::{PublicKey, StaticSecret};
 use zeroize::{Zeroize, ZeroizeOnDrop};
 
@@ -77,11 +78,58 @@ impl X25519Public {
     pub fn to_bytes(&self) -> [u8; 32] {
         *self.0.as_bytes()
     }
+
+    /// X25519 gives the same secret for several forms of one key: with the top
+    /// bit set, reduced or not, or with a low-order point added. Every honestly
+    /// generated key has just one form, so handshakes refuse the others. An old
+    /// first message could otherwise come back in disguise.
+    pub fn require_canonical(&self) -> Result<(), PrimitiveError> {
+        let bytes = self.to_bytes();
+        MontgomeryPoint(bytes)
+            .to_edwards(0)
+            .filter(|point| point.to_montgomery().0 == bytes && point.is_torsion_free())
+            .map(|_| ())
+            .ok_or(PrimitiveError::InvalidPublicKey)
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_key_has_exactly_one_accepted_form() {
+        use curve25519_dalek::constants::EIGHT_TORSION;
+        let secret = X25519Secret::generate().unwrap();
+        let peer = X25519Secret::generate().unwrap();
+        let key = peer.public_key();
+        key.require_canonical().unwrap();
+        let mut top_bit = key.to_bytes();
+        top_bit[31] |= 0x80;
+        let mut forms = vec![top_bit];
+        let point = MontgomeryPoint(key.to_bytes()).to_edwards(0).unwrap();
+        forms.extend(
+            EIGHT_TORSION[1..]
+                .iter()
+                .map(|low| (point + low).to_montgomery().0),
+        );
+        for form in forms {
+            let form = X25519Public::from_bytes(form).unwrap();
+            assert_eq!(secret.diffie_hellman(&form), secret.diffie_hellman(&key));
+            assert!(form.require_canonical().is_err());
+        }
+        // 2 is not a point of the curve but of its twist, p + 9 is not reduced.
+        let mut unreduced = [0xff; 32];
+        (unreduced[0], unreduced[31]) = (0xf6, 0x7f);
+        let mut twist = [0; 32];
+        twist[0] = 2;
+        for bytes in [unreduced, twist] {
+            assert!(X25519Public::from_bytes(bytes)
+                .unwrap()
+                .require_canonical()
+                .is_err());
+        }
+    }
     use hex_literal::hex;
 
     #[test]

@@ -157,47 +157,46 @@ impl Encoder {
             }
             return out;
         }
-        let x = eval_point(idx);
+        let points: Vec<u16> = (0..self.k_chunks).map(|i| eval_point(i as u16)).collect();
+        let weights = Lagrange::new(points).weights(eval_point(idx));
         for col in 0..SYMS {
-            let y = lagrange_eval(
-                self.k_chunks,
-                |i| eval_point(i as u16),
-                |i| self.data[i * SYMS + col],
-                x,
-            );
-            let bytes = y.to_be_bytes();
-            out[2 * col] = bytes[0];
-            out[2 * col + 1] = bytes[1];
+            let y = (0..self.k_chunks).fold(0, |acc, i| {
+                acc ^ gf_mul(self.data[i * SYMS + col], weights[i])
+            });
+            out[2 * col..2 * col + 2].copy_from_slice(&y.to_be_bytes());
         }
         out
     }
 }
 
-fn lagrange_eval(
-    k: usize,
-    x_at: impl Fn(usize) -> u16,
-    y_at: impl Fn(usize) -> u16,
-    x: u16,
-) -> u16 {
-    let mut acc = 0u16;
-    for i in 0..k {
-        let xi = x_at(i);
-        let mut li = 1u16;
-        for j in 0..k {
-            if i == j {
-                continue;
-            }
-            let xj = x_at(j);
-            let num = x ^ xj;
-            let den = xi ^ xj;
-            if den == 0 {
-                return 0;
-            }
-            li = gf_mul(li, gf_mul(num, gf_inv(den)));
-        }
-        acc ^= gf_mul(y_at(i), li);
+/// Lagrange interpolation. The weights depend on the points alone, so one set
+/// serves all symbols of a chunk.
+struct Lagrange {
+    points: Vec<u16>,
+    /// Product of (x_i - x_j) over all other points.
+    spread: Vec<u16>,
+}
+
+impl Lagrange {
+    fn new(points: Vec<u16>) -> Self {
+        let spread = |i: usize| {
+            let others = points.iter().enumerate().filter(|(j, _)| *j != i);
+            others.fold(1, |acc, (_, x)| gf_mul(acc, points[i] ^ x))
+        };
+        let spread = (0..points.len()).map(spread).collect();
+        Self { points, spread }
     }
-    acc
+
+    fn weights(&self, x: u16) -> Vec<u16> {
+        if let Some(at) = self.points.iter().position(|p| *p == x) {
+            return (0..self.points.len()).map(|i| u16::from(i == at)).collect();
+        }
+        let all = self.points.iter().fold(1, |acc, p| gf_mul(acc, x ^ p));
+        let pairs = self.points.iter().zip(&self.spread);
+        pairs
+            .map(|(p, spread)| gf_mul(all, gf_inv(gf_mul(x ^ p, *spread))))
+            .collect()
+    }
 }
 
 #[derive(Clone)]
@@ -365,21 +364,15 @@ impl Decoder {
             .map(|(idx, payload)| (*idx, *payload))
             .collect();
         let mut out = vec![0u8; total];
-        for col in 0..SYMS {
-            for i in 0..self.k_chunks {
-                let xi = eval_point(i as u16);
-                let y = lagrange_eval(
-                    self.k_chunks,
-                    |t| eval_point(pts[t].0),
-                    |t| {
-                        let payload = &pts[t].1;
-                        u16::from_be_bytes([payload[2 * col], payload[2 * col + 1]])
-                    },
-                    xi,
-                );
-                let bytes = y.to_be_bytes();
-                out[i * CHUNK_DATA + 2 * col] = bytes[0];
-                out[i * CHUNK_DATA + 2 * col + 1] = bytes[1];
+        let basis = Lagrange::new(pts.iter().map(|(idx, _)| eval_point(*idx)).collect());
+        for (i, chunk) in out.chunks_exact_mut(CHUNK_DATA).enumerate() {
+            let weights = basis.weights(eval_point(i as u16));
+            for (col, symbol) in chunk.chunks_exact_mut(2).enumerate() {
+                let y = pts.iter().zip(&weights).fold(0, |acc, ((_, payload), w)| {
+                    let known = u16::from_be_bytes([payload[2 * col], payload[2 * col + 1]]);
+                    acc ^ gf_mul(known, *w)
+                });
+                symbol.copy_from_slice(&y.to_be_bytes());
             }
         }
         out.truncate(self.message_len);
@@ -390,6 +383,51 @@ impl Decoder {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The textbook form, one quotient at a time.
+    fn interpolate(points: &[(u16, u16)], x: u16) -> u16 {
+        points.iter().fold(0, |acc, &(xi, yi)| {
+            let others = points.iter().filter(|(xj, _)| *xj != xi);
+            acc ^ others.fold(yi, |li, (xj, _)| {
+                gf_mul(li, gf_mul(x ^ xj, gf_inv(xi ^ xj)))
+            })
+        })
+    }
+
+    #[test]
+    fn weights_agree_with_the_textbook_form() {
+        let points: Vec<(u16, u16)> = (0..49u16)
+            .map(|i| {
+                (
+                    i.wrapping_mul(2_654).wrapping_add(7),
+                    i.wrapping_mul(40_503),
+                )
+            })
+            .collect();
+        let basis = Lagrange::new(points.iter().map(|p| p.0).collect());
+        for x in [0, 1, 7, 2_661, 9_999, u16::MAX] {
+            let weights = basis.weights(x);
+            let sum = points.iter().zip(&weights);
+            let y = sum.fold(0, |acc, ((_, y), w)| acc ^ gf_mul(*y, *w));
+            assert_eq!(y, interpolate(&points, x), "{x}");
+        }
+    }
+
+    /// Any 49 different chunks will do, also from far beyond the first ones.
+    #[test]
+    fn any_large_enough_set_of_chunks_decodes() {
+        let message: Vec<u8> = (0..1_568u32).map(|i| (i * 7 % 251) as u8).collect();
+        let mut encoder = Encoder::new(&message);
+        encoder.next = 40;
+        let mut decoder = Decoder::new(message.len());
+        for i in 0..120 {
+            let chunk = encoder.next_chunk();
+            if i % 2 == 0 {
+                decoder.add_chunk(&chunk).unwrap();
+            }
+        }
+        assert_eq!(decoder.message().unwrap(), message);
+    }
 
     #[test]
     fn systematic_roundtrip() {

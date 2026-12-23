@@ -3,6 +3,10 @@
 //! Incremental Encaps1 produces ct1 from the 64-byte header (ρ ‖ H(ek))
 //! using FIPS 203 K-PKE. This module remains experimental, but its wire and
 //! persisted-state parsers are strict, bounded, and canonical.
+//!
+//! The encapsulating end has the secret of an epoch as soon as it makes ct1.
+//! The other end has it only after all of ct2 arrived. Until then nobody may
+//! use it, so every message names the epoch before, see [`sending_epoch`].
 
 pub mod auth;
 pub mod rs;
@@ -100,6 +104,15 @@ impl BraidMessage {
 
 pub type SckaMessage = BraidMessage;
 
+/// Epoch of the message keys that go with a message of the Braid. Both ends
+/// know this one, whichever of them sends.
+pub fn sending_epoch(message: &BraidMessage) -> Result<u64, PrimitiveError> {
+    message
+        .epoch
+        .checked_sub(1)
+        .ok_or(PrimitiveError::InvalidLength)
+}
+
 #[derive(Clone)]
 enum Agent {
     KeysUnsampled,
@@ -136,28 +149,20 @@ enum Agent {
         ct1: [u8; CT1_LEN],
         ct1_enc: Encoder,
         ek_dec: Decoder,
-        ss: [u8; 32],
-        emitted_ss: bool,
     },
     EkReceivedCt1Sampled {
         secret: EncapsSecret,
         ct1: [u8; CT1_LEN],
         ek_vector: Vec<u8>,
         ct1_enc: Encoder,
-        ss: [u8; 32],
-        emitted_ss: bool,
     },
     Ct1Acknowledged {
         secret: EncapsSecret,
         ct1: [u8; CT1_LEN],
         ek_dec: Decoder,
-        ss: [u8; 32],
-        emitted_ss: bool,
     },
     Ct2Sampled {
         ct2_enc: Encoder,
-        ss: [u8; 32],
-        emitted_ss: bool,
     },
 }
 
@@ -193,73 +198,41 @@ impl BraidScka {
         })
     }
 
-    pub fn promote_header_to_ek(&mut self) {}
-
-    pub fn send(&mut self) -> Result<(BraidMessage, u64, Option<SckaOutput>), PrimitiveError> {
-        self.encaps1_if_needed()?;
-        let epoch = self.epoch;
-        let sending_epoch = epoch.saturating_sub(1);
-        match &mut self.agent {
+    /// The next message, and the secret of this epoch at the moment it is made.
+    pub fn send(&mut self) -> Result<(BraidMessage, Option<SckaOutput>), PrimitiveError> {
+        let output = self.encaps1_if_needed()?;
+        let (typ, data) = match &mut self.agent {
             Agent::KeysUnsampled => {
                 let (dk, pk) = MlKemSecret::generate()?;
                 let (header_bytes, t) = header_from_ek(pk.as_bytes());
-                let mac = self.auth.mac_hdr(epoch, &header_bytes);
-                let mut payload = header_bytes.to_vec();
-                payload.extend_from_slice(&mac);
-                let mut header_enc = Encoder::new(&payload);
+                let mac = self.auth.mac_hdr(self.epoch, &header_bytes);
+                let mut header_enc = Encoder::new(&[&header_bytes[..], &mac].concat());
                 let chunk = header_enc.next_chunk();
                 self.agent = Agent::KeysSampled {
                     dk,
                     ek_vector: t.to_vec(),
                     header_enc,
                 };
-                Ok((Self::msg(epoch, BraidType::Hdr, chunk), sending_epoch, None))
+                (BraidType::Hdr, chunk)
             }
-            Agent::KeysSampled { header_enc, .. } => {
-                let chunk = header_enc.next_chunk();
-                Ok((Self::msg(epoch, BraidType::Hdr, chunk), sending_epoch, None))
+            Agent::KeysSampled { header_enc, .. } => (BraidType::Hdr, header_enc.next_chunk()),
+            Agent::HeaderSent { ek_enc, .. } => (BraidType::Ek, ek_enc.next_chunk()),
+            Agent::Ct1Received { ek_enc, .. } => (BraidType::EkCt1Ack, ek_enc.next_chunk()),
+            Agent::Ct1Sampled { ct1_enc, .. } | Agent::EkReceivedCt1Sampled { ct1_enc, .. } => {
+                (BraidType::Ct1, ct1_enc.next_chunk())
             }
-            Agent::HeaderSent { ek_enc, .. } => {
-                let chunk = ek_enc.next_chunk();
-                Ok((Self::msg(epoch, BraidType::Ek, chunk), sending_epoch, None))
-            }
-            Agent::Ct1Received { ek_enc, .. } => {
-                let chunk = ek_enc.next_chunk();
-                Ok((
-                    Self::msg(epoch, BraidType::EkCt1Ack, chunk),
-                    sending_epoch,
-                    None,
-                ))
-            }
+            Agent::Ct2Sampled { ct2_enc } => (BraidType::Ct2, ct2_enc.next_chunk()),
             Agent::EkSentCt1Received { .. }
             | Agent::NoHeaderReceived { .. }
             | Agent::HeaderReceived { .. }
-            | Agent::Ct1Acknowledged { .. } => Ok((
-                Self::msg(epoch, BraidType::None, Vec::new()),
-                sending_epoch,
-                None,
-            )),
-            Agent::Ct1Sampled { ct1_enc, .. } | Agent::EkReceivedCt1Sampled { ct1_enc, .. } => {
-                let chunk = ct1_enc.next_chunk();
-                Ok((Self::msg(epoch, BraidType::Ct1, chunk), sending_epoch, None))
-            }
-            Agent::Ct2Sampled { ct2_enc, .. } => {
-                let chunk = ct2_enc.next_chunk();
-                Ok((Self::msg(epoch, BraidType::Ct2, chunk), sending_epoch, None))
-            }
-        }
+            | Agent::Ct1Acknowledged { .. } => (BraidType::None, Vec::new()),
+        };
+        let epoch = self.epoch;
+        Ok((BraidMessage { epoch, typ, data }, output))
     }
 
-    fn msg(epoch: u64, typ: BraidType, data: Vec<u8>) -> BraidMessage {
-        BraidMessage { epoch, typ, data }
-    }
-
-    pub fn receive(
-        &mut self,
-        msg: &BraidMessage,
-    ) -> Result<(u64, Option<SckaOutput>), PrimitiveError> {
+    pub fn receive(&mut self, msg: &BraidMessage) -> Result<Option<SckaOutput>, PrimitiveError> {
         validate_message(msg)?;
-        let receiving_epoch = self.epoch.saturating_sub(1);
         let next_epoch = self
             .epoch
             .checked_add(1)
@@ -269,7 +242,7 @@ impl BraidScka {
         }
 
         match &mut self.agent {
-            Agent::KeysUnsampled => Ok((receiving_epoch, None)),
+            Agent::KeysUnsampled => Ok(None),
             Agent::KeysSampled { ek_vector, dk, .. } => {
                 if msg.epoch == self.epoch && msg.typ == BraidType::Ct1 {
                     let dk = dk.clone();
@@ -282,7 +255,7 @@ impl BraidScka {
                         ct1_dec,
                     };
                 }
-                Ok((receiving_epoch, None))
+                Ok(None)
             }
             Agent::HeaderSent {
                 ct1_dec,
@@ -300,7 +273,7 @@ impl BraidScka {
                         };
                     }
                 }
-                Ok((receiving_epoch, None))
+                Ok(None)
             }
             Agent::Ct1Received { .. } => {
                 if msg.epoch == self.epoch && msg.typ == BraidType::Ct2 {
@@ -312,7 +285,7 @@ impl BraidScka {
                         self.agent = Agent::EkSentCt1Received { dk, ct1, ct2_dec };
                     }
                 }
-                Ok((receiving_epoch, None))
+                Ok(None)
             }
             Agent::EkSentCt1Received { ct2_dec, dk, ct1 } => {
                 if msg.epoch == self.epoch && msg.typ == BraidType::Ct2 {
@@ -345,10 +318,10 @@ impl BraidScka {
                         self.agent = Agent::NoHeaderReceived {
                             header_dec: Decoder::new(HEADER_SIZE + MAC_SIZE),
                         };
-                        return Ok((receiving_epoch, Some(output)));
+                        return Ok(Some(output));
                     }
                 }
-                Ok((receiving_epoch, None))
+                Ok(None)
             }
             Agent::NoHeaderReceived { header_dec } => {
                 if msg.epoch == self.epoch && msg.typ == BraidType::Hdr {
@@ -372,222 +345,131 @@ impl BraidScka {
                         };
                     }
                 }
-                Ok((receiving_epoch, None))
+                Ok(None)
             }
-            Agent::HeaderReceived { .. } => Ok((receiving_epoch, None)),
-            Agent::Ct1Sampled { .. } => self.recv_ek_or_ack(msg, receiving_epoch),
+            Agent::HeaderReceived { .. } => Ok(None),
+            Agent::Ct1Sampled { .. } => self.recv_ek_or_ack(msg),
             Agent::EkReceivedCt1Sampled { .. } => {
                 if msg.epoch == self.epoch
                     && matches!(msg.typ, BraidType::EkCt1Ack | BraidType::Ct1Ack)
                 {
-                    self.finish_encaps2()?;
+                    if let Agent::EkReceivedCt1Sampled {
+                        secret,
+                        ct1,
+                        ek_vector,
+                        ..
+                    } = &self.agent
+                    {
+                        self.agent =
+                            Self::ct2_state(&self.auth, self.epoch, secret, ct1, ek_vector)?;
+                    }
                 }
-                if msg.epoch == next_epoch {
-                    return self.complete_encapsulator(receiving_epoch, msg.epoch);
-                }
-                Ok((receiving_epoch, None))
+                Ok(None)
             }
-            Agent::Ct1Acknowledged { .. } => {
+            Agent::Ct1Acknowledged {
+                secret,
+                ct1,
+                ek_dec,
+            } => {
                 if msg.epoch == self.epoch && matches!(msg.typ, BraidType::Ek | BraidType::EkCt1Ack)
                 {
-                    if let Agent::Ct1Acknowledged {
-                        secret,
-                        ct1,
-                        ek_dec,
-                        ss,
-                        emitted_ss,
-                    } = &mut self.agent
-                    {
-                        ek_dec.add_chunk(&msg.data)?;
-                        if ek_dec.has_message() {
-                            let t = ek_dec.message().ok_or(PrimitiveError::Internal)?.to_vec();
-                            let ct2 = encaps2(secret, &t)?;
-                            let mut joined = [0u8; 1088];
-                            joined[..CT1_LEN].copy_from_slice(ct1);
-                            joined[CT1_LEN..].copy_from_slice(&ct2);
-                            let mac = self.auth.mac_ct(self.epoch, &joined);
-                            let mut ct2_mac = ct2.to_vec();
-                            ct2_mac.extend_from_slice(&mac);
-                            self.agent = Agent::Ct2Sampled {
-                                ct2_enc: Encoder::new(&ct2_mac),
-                                ss: *ss,
-                                emitted_ss: *emitted_ss,
-                            };
-                        }
+                    ek_dec.add_chunk(&msg.data)?;
+                    if let Some(t) = ek_dec.message().map(<[u8]>::to_vec) {
+                        self.agent = Self::ct2_state(&self.auth, self.epoch, secret, ct1, &t)?;
                     }
                 }
-                Ok((receiving_epoch, None))
+                Ok(None)
             }
             Agent::Ct2Sampled { .. } => {
+                // The peer has the secret now, and the roles change.
                 if msg.epoch == next_epoch {
-                    return self.complete_encapsulator(receiving_epoch, msg.epoch);
+                    self.epoch = next_epoch;
+                    self.agent = Agent::KeysUnsampled;
                 }
-                Ok((receiving_epoch, None))
+                Ok(None)
             }
         }
     }
 
-    fn recv_ek_or_ack(
-        &mut self,
-        msg: &BraidMessage,
-        receiving_epoch: u64,
-    ) -> Result<(u64, Option<SckaOutput>), PrimitiveError> {
-        if msg.epoch != self.epoch {
-            return Ok((receiving_epoch, None));
+    fn recv_ek_or_ack(&mut self, msg: &BraidMessage) -> Result<Option<SckaOutput>, PrimitiveError> {
+        if msg.epoch != self.epoch || !matches!(msg.typ, BraidType::Ek | BraidType::EkCt1Ack) {
+            return Ok(None);
         }
-        match msg.typ {
-            BraidType::Ek | BraidType::EkCt1Ack => {
-                if let Agent::Ct1Sampled { ek_dec, .. } = &mut self.agent {
-                    ek_dec.add_chunk(&msg.data)?;
-                }
-                let complete =
-                    matches!(&self.agent, Agent::Ct1Sampled { ek_dec, .. } if ek_dec.has_message());
-                let ack = msg.typ == BraidType::EkCt1Ack;
-                if complete && ack {
-                    if let Agent::Ct1Sampled {
-                        secret,
-                        ct1,
-                        ek_dec,
-                        ss,
-                        emitted_ss,
-                        ..
-                    } = &self.agent
-                    {
-                        let t = ek_dec.message().ok_or(PrimitiveError::Internal)?.to_vec();
-                        let ct2 = encaps2(secret, &t)?;
-                        let mut joined = [0u8; 1088];
-                        joined[..CT1_LEN].copy_from_slice(ct1);
-                        joined[CT1_LEN..].copy_from_slice(&ct2);
-                        let mac = self.auth.mac_ct(self.epoch, &joined);
-                        let mut ct2_mac = ct2.to_vec();
-                        ct2_mac.extend_from_slice(&mac);
-                        self.agent = Agent::Ct2Sampled {
-                            ct2_enc: Encoder::new(&ct2_mac),
-                            ss: *ss,
-                            emitted_ss: *emitted_ss,
-                        };
-                    }
-                } else if complete {
-                    if let Agent::Ct1Sampled {
-                        secret,
-                        ct1,
-                        ek_dec,
-                        ct1_enc,
-                        ss,
-                        emitted_ss,
-                    } = &self.agent
-                    {
-                        self.agent = Agent::EkReceivedCt1Sampled {
-                            secret: secret.clone(),
-                            ct1: *ct1,
-                            ek_vector: ek_dec.message().ok_or(PrimitiveError::Internal)?.to_vec(),
-                            ct1_enc: ct1_enc.clone(),
-                            ss: *ss,
-                            emitted_ss: *emitted_ss,
-                        };
-                    }
-                } else if ack {
-                    if let Agent::Ct1Sampled {
-                        secret,
-                        ct1,
-                        ek_dec,
-                        ss,
-                        emitted_ss,
-                        ..
-                    } = &self.agent
-                    {
-                        self.agent = Agent::Ct1Acknowledged {
-                            secret: secret.clone(),
-                            ct1: *ct1,
-                            ek_dec: ek_dec.clone(),
-                            ss: *ss,
-                            emitted_ss: *emitted_ss,
-                        };
-                    }
-                }
-            }
-            _ => {}
-        }
-        Ok((receiving_epoch, None))
-    }
-
-    fn finish_encaps2(&mut self) -> Result<(), PrimitiveError> {
-        if let Agent::EkReceivedCt1Sampled {
+        let Agent::Ct1Sampled {
             secret,
             ct1,
-            ek_vector,
-            ss,
-            emitted_ss,
-            ..
-        } = &self.agent
-        {
-            let ct2 = encaps2(secret, ek_vector)?;
-            let mut joined = [0u8; 1088];
-            joined[..CT1_LEN].copy_from_slice(ct1);
-            joined[CT1_LEN..].copy_from_slice(&ct2);
-            let mac = self.auth.mac_ct(self.epoch, &joined);
-            let mut ct2_mac = ct2.to_vec();
-            ct2_mac.extend_from_slice(&mac);
-            self.agent = Agent::Ct2Sampled {
-                ct2_enc: Encoder::new(&ct2_mac),
-                ss: *ss,
-                emitted_ss: *emitted_ss,
-            };
-        }
-        Ok(())
-    }
-
-    fn complete_encapsulator(
-        &mut self,
-        receiving_epoch: u64,
-        new_epoch: u64,
-    ) -> Result<(u64, Option<SckaOutput>), PrimitiveError> {
-        let ss = match &mut self.agent {
-            Agent::Ct2Sampled { ss, .. } | Agent::EkReceivedCt1Sampled { ss, .. } => {
-                let copy = *ss;
-                ss.zeroize();
-                copy
+            ct1_enc,
+            ek_dec,
+        } = &mut self.agent
+        else {
+            return Err(PrimitiveError::Internal);
+        };
+        ek_dec.add_chunk(&msg.data)?;
+        let ack = msg.typ == BraidType::EkCt1Ack;
+        let next = match ek_dec.message().map(<[u8]>::to_vec) {
+            Some(ek_vector) if ack => {
+                Self::ct2_state(&self.auth, self.epoch, secret, ct1, &ek_vector)?
             }
-            _ => return Err(PrimitiveError::Internal),
+            Some(ek_vector) => Agent::EkReceivedCt1Sampled {
+                secret: secret.clone(),
+                ct1: *ct1,
+                ek_vector,
+                ct1_enc: ct1_enc.clone(),
+            },
+            None if ack => Agent::Ct1Acknowledged {
+                secret: secret.clone(),
+                ct1: *ct1,
+                ek_dec: ek_dec.clone(),
+            },
+            None => return Ok(None),
         };
-        let output = SckaOutput {
-            epoch: self.epoch,
-            key: ss,
-        };
-        self.epoch = new_epoch;
-        self.agent = Agent::KeysUnsampled;
-        Ok((receiving_epoch, Some(output)))
+        self.agent = next;
+        Ok(None)
     }
 
-    fn encaps1_if_needed(&mut self) -> Result<(), PrimitiveError> {
-        if let Agent::HeaderReceived {
+    /// Encaps2, once the whole key is here and the peer has all of ct1.
+    fn ct2_state(
+        auth: &Authenticator,
+        epoch: u64,
+        secret: &EncapsSecret,
+        ct1: &[u8; CT1_LEN],
+        ek_vector: &[u8],
+    ) -> Result<Agent, PrimitiveError> {
+        let ct2 = encaps2(secret, ek_vector)?;
+        let mac = auth.mac_ct(epoch, &join_ct(ct1, &ct2));
+        Ok(Agent::Ct2Sampled {
+            ct2_enc: Encoder::new(&[&ct2[..], &mac].concat()),
+        })
+    }
+
+    fn encaps1_if_needed(&mut self) -> Result<Option<SckaOutput>, PrimitiveError> {
+        let Agent::HeaderReceived {
             ek_seed,
             hek,
             ek_dec,
         } = &self.agent
-        {
-            let mut header = [0u8; 64];
-            header[..32].copy_from_slice(ek_seed);
-            header[32..].copy_from_slice(hek);
-            let (secret, ct1, mut ss_raw) = encaps1(&header)?;
-            let ss_result = kdf_ok(&ss_raw, self.epoch);
-            ss_raw.zeroize();
-            let ss = ss_result?;
-            self.auth.update(self.epoch, &ss)?;
-            self.agent = Agent::Ct1Sampled {
-                secret,
-                ct1,
-                ct1_enc: Encoder::new(&ct1),
-                ek_dec: ek_dec.clone(),
-                ss,
-                emitted_ss: false,
-            };
-        }
-        Ok(())
+        else {
+            return Ok(None);
+        };
+        let (secret, ct1, mut ss_raw) = encaps1(&[&ek_seed[..], hek].concat())?;
+        let key = kdf_ok(&ss_raw, self.epoch);
+        ss_raw.zeroize();
+        let output = SckaOutput {
+            epoch: self.epoch,
+            key: key?,
+        };
+        self.auth.update(self.epoch, &output.key)?;
+        self.agent = Agent::Ct1Sampled {
+            secret,
+            ct1,
+            ct1_enc: Encoder::new(&ct1),
+            ek_dec: ek_dec.clone(),
+        };
+        Ok(Some(output))
     }
 
     pub fn serialize(&self) -> Vec<u8> {
-        let mut out = b"VCBRAID3".to_vec();
+        let mut out = b"VCBRAID4".to_vec();
         out.extend_from_slice(&self.epoch.to_le_bytes());
         out.extend_from_slice(&self.auth.encode());
         self.agent.write(&mut out);
@@ -599,8 +481,8 @@ impl BraidScka {
             return Err(PrimitiveError::LimitExceeded);
         }
         match &data[..8] {
-            b"VCBRAID3" => deserialize_v3(data),
-            b"VCBRAID2" | b"VCBRAID1" => deserialize_compact(data),
+            // Older versions belong to ML-KEM-768.
+            b"VCBRAID4" => deserialize_v4(data),
             _ => Err(PrimitiveError::InvalidLength),
         }
     }
@@ -655,14 +537,6 @@ fn take_exact_vec(data: &[u8], i: &mut usize, expected: usize) -> Result<Vec<u8>
 
 fn take_arr<const N: usize>(data: &[u8], i: &mut usize) -> Result<[u8; N], PrimitiveError> {
     Ok(take(data, i, N)?.try_into().unwrap())
-}
-
-fn take_bool(data: &[u8], i: &mut usize) -> Result<bool, PrimitiveError> {
-    match take(data, i, 1)?[0] {
-        0 => Ok(false),
-        1 => Ok(true),
-        _ => Err(PrimitiveError::InvalidLength),
-    }
 }
 
 fn take_enc(data: &[u8], i: &mut usize) -> Result<Encoder, PrimitiveError> {
@@ -736,56 +610,38 @@ impl Agent {
                 ct1,
                 ct1_enc,
                 ek_dec,
-                ss,
-                emitted_ss,
             } => {
                 out.push(7);
                 out.extend_from_slice(&secret.encode());
                 out.extend_from_slice(ct1);
                 put_slice(out, &ct1_enc.encode());
                 put_slice(out, &ek_dec.encode());
-                out.extend_from_slice(ss);
-                out.push(u8::from(*emitted_ss));
             }
             Agent::EkReceivedCt1Sampled {
                 secret,
                 ct1,
                 ek_vector,
                 ct1_enc,
-                ss,
-                emitted_ss,
             } => {
                 out.push(8);
                 out.extend_from_slice(&secret.encode());
                 out.extend_from_slice(ct1);
                 put_slice(out, ek_vector);
                 put_slice(out, &ct1_enc.encode());
-                out.extend_from_slice(ss);
-                out.push(u8::from(*emitted_ss));
             }
             Agent::Ct1Acknowledged {
                 secret,
                 ct1,
                 ek_dec,
-                ss,
-                emitted_ss,
             } => {
                 out.push(9);
                 out.extend_from_slice(&secret.encode());
                 out.extend_from_slice(ct1);
                 put_slice(out, &ek_dec.encode());
-                out.extend_from_slice(ss);
-                out.push(u8::from(*emitted_ss));
             }
-            Agent::Ct2Sampled {
-                ct2_enc,
-                ss,
-                emitted_ss,
-            } => {
+            Agent::Ct2Sampled { ct2_enc } => {
                 out.push(10);
                 put_slice(out, &ct2_enc.encode());
-                out.extend_from_slice(ss);
-                out.push(u8::from(*emitted_ss));
             }
         }
     }
@@ -826,35 +682,27 @@ impl Agent {
                 ct1: take_arr(data, i)?,
                 ct1_enc: take_enc(data, i)?,
                 ek_dec: take_dec(data, i)?,
-                ss: take_arr(data, i)?,
-                emitted_ss: take_bool(data, i)?,
             }),
             8 => Ok(Agent::EkReceivedCt1Sampled {
                 secret: take_secret(data, i)?,
                 ct1: take_arr(data, i)?,
                 ek_vector: take_exact_vec(data, i, EK_SIZE)?,
                 ct1_enc: take_enc(data, i)?,
-                ss: take_arr(data, i)?,
-                emitted_ss: take_bool(data, i)?,
             }),
             9 => Ok(Agent::Ct1Acknowledged {
                 secret: take_secret(data, i)?,
                 ct1: take_arr(data, i)?,
                 ek_dec: take_dec(data, i)?,
-                ss: take_arr(data, i)?,
-                emitted_ss: take_bool(data, i)?,
             }),
             10 => Ok(Agent::Ct2Sampled {
                 ct2_enc: take_enc(data, i)?,
-                ss: take_arr(data, i)?,
-                emitted_ss: take_bool(data, i)?,
             }),
             _ => Err(PrimitiveError::InvalidLength),
         }
     }
 }
 
-fn deserialize_v3(data: &[u8]) -> Result<BraidScka, PrimitiveError> {
+fn deserialize_v4(data: &[u8]) -> Result<BraidScka, PrimitiveError> {
     let mut i = 8usize;
     let epoch = u64::from_le_bytes(take(data, &mut i, 8)?.try_into().unwrap());
     let auth = Authenticator::decode(&take_arr(data, &mut i)?);
@@ -862,29 +710,6 @@ fn deserialize_v3(data: &[u8]) -> Result<BraidScka, PrimitiveError> {
     if i != data.len() {
         return Err(PrimitiveError::InvalidLength);
     }
-    Ok(BraidScka { epoch, auth, agent })
-}
-
-fn deserialize_compact(data: &[u8]) -> Result<BraidScka, PrimitiveError> {
-    if data.len() != 81 {
-        return Err(PrimitiveError::InvalidLength);
-    }
-    let epoch = u64::from_le_bytes(data[8..16].try_into().unwrap());
-    let mut auth_bytes = [0u8; 64];
-    auth_bytes.copy_from_slice(&data[16..80]);
-    let auth = Authenticator::decode(&auth_bytes);
-    let bob_like = match data[80] {
-        0 => false,
-        1 => true,
-        _ => return Err(PrimitiveError::InvalidLength),
-    };
-    let agent = if bob_like {
-        Agent::NoHeaderReceived {
-            header_dec: Decoder::new(HEADER_SIZE + MAC_SIZE),
-        }
-    } else {
-        Agent::KeysUnsampled
-    };
     Ok(BraidScka { epoch, auth, agent })
 }
 
@@ -896,22 +721,12 @@ pub fn drive_until_key(
     let mut ka = None;
     let mut kb = None;
     for _ in 0..max_rounds {
-        let (ma, _, oa) = a.send()?;
-        if let Some(output) = oa {
-            ka = Some(output.key);
-        }
-        let (_, ob) = b.receive(&ma)?;
-        if let Some(output) = ob {
-            kb = Some(output.key);
-        }
-        let (mb, _, ob2) = b.send()?;
-        if let Some(output) = ob2 {
-            kb = Some(output.key);
-        }
-        let (_, oa2) = a.receive(&mb)?;
-        if let Some(output) = oa2 {
-            ka = Some(output.key);
-        }
+        let (ma, made) = a.send()?;
+        ka = made.map(|o| o.key).or(ka);
+        kb = b.receive(&ma)?.map(|o| o.key).or(kb);
+        let (mb, made) = b.send()?;
+        kb = made.map(|o| o.key).or(kb);
+        ka = a.receive(&mb)?.map(|o| o.key).or(ka);
         if let (Some(x), Some(y)) = (ka, kb) {
             return Ok((x, y));
         }
@@ -941,12 +756,12 @@ mod tests {
         let mut saw_ct1_before_ek = false;
         let mut saw_ek = false;
         for _ in 0..200 {
-            let (ma, _, _) = a.send().unwrap();
+            let (ma, _) = a.send().unwrap();
             if ma.typ == BraidType::Ek {
                 saw_ek = true;
             }
             b.receive(&ma).unwrap();
-            let (mb, _, _) = b.send().unwrap();
+            let (mb, _) = b.send().unwrap();
             if mb.typ == BraidType::Ct1 && !saw_ek {
                 saw_ct1_before_ek = true;
             }
@@ -964,9 +779,9 @@ mod tests {
         let mut a = BraidScka::init_alice(&sk).unwrap();
         let mut b = BraidScka::init_bob(&sk).unwrap();
         for _ in 0..12 {
-            let (message, _, _) = a.send().unwrap();
+            let (message, _) = a.send().unwrap();
             b.receive(&message).unwrap();
-            let (message, _, _) = b.send().unwrap();
+            let (message, _) = b.send().unwrap();
             a.receive(&message).unwrap();
         }
         let mut a = BraidScka::deserialize(&a.serialize()).unwrap();
@@ -997,13 +812,50 @@ mod tests {
         assert!(BraidMessage::decode(&encoded).is_err());
     }
 
+    /// Runs both ends in random order over several epochs, with losses. Each
+    /// message must name an epoch whose secret both ends already have.
     #[test]
-    fn compact_boolean_is_canonical() {
-        let mut compact = b"VCBRAID2".to_vec();
-        compact.extend_from_slice(&1u64.to_le_bytes());
-        compact.extend_from_slice(&[0u8; 64]);
-        compact.push(2);
-        assert!(BraidScka::deserialize(&compact).is_err());
+    fn a_message_only_names_an_epoch_that_both_ends_know() {
+        for seed in 1..=4u64 {
+            let mut ends = [
+                BraidScka::init_alice(&[8; 32]).unwrap(),
+                BraidScka::init_bob(&[8; 32]).unwrap(),
+            ];
+            let mut known = [vec![[0; 32]], vec![[0; 32]]];
+            let mut dice = seed;
+            for _ in 0..4_000 {
+                dice ^= dice << 13;
+                dice ^= dice >> 7;
+                dice ^= dice << 17;
+                let from = (dice % 2) as usize;
+                let (message, made) = ends[from].send().unwrap();
+                if let Some(output) = made {
+                    assert_eq!(output.epoch, known[from].len() as u64);
+                    known[from].push(output.key);
+                }
+                assert!(sending_epoch(&message).unwrap() < known[from].len() as u64);
+                if dice % 7 == 0 {
+                    continue;
+                }
+                if let Some(output) = ends[1 - from].receive(&message).unwrap() {
+                    assert_eq!(output.epoch, known[1 - from].len() as u64);
+                    known[1 - from].push(output.key);
+                }
+                assert!(sending_epoch(&message).unwrap() < known[1 - from].len() as u64);
+            }
+            let shared = known[0].len().min(known[1].len());
+            assert!(shared > 10, "only {shared} epochs");
+            assert_eq!(known[0][..shared], known[1][..shared]);
+        }
+    }
+
+    #[test]
+    fn states_of_the_768_format_are_refused() {
+        let mut blob = BraidScka::init_alice(&[1; 32]).unwrap().serialize();
+        for version in *b"123" {
+            blob[7] = version;
+            assert!(BraidScka::deserialize(&blob).is_err());
+        }
     }
 
     #[test]
@@ -1012,9 +864,9 @@ mod tests {
         let mut a = BraidScka::init_alice(&sk).unwrap();
         let mut b = BraidScka::init_bob(&sk).unwrap();
         for _ in 0..120 {
-            let (ma, _, _) = a.send().unwrap();
+            let (ma, _) = a.send().unwrap();
             b.receive(&ma).unwrap();
-            let (mb, _, _) = b.send().unwrap();
+            let (mb, _) = b.send().unwrap();
             a.receive(&mb).unwrap();
             BraidScka::deserialize(&a.serialize()).unwrap();
         }

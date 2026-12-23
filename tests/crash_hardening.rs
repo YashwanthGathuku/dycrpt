@@ -4,7 +4,6 @@ use voicechat_crypto::padding::{pad_to_bucket, unpad, DEFAULT_BUCKETS};
 use voicechat_crypto::policy::{select_profile, CryptoProfile};
 use voicechat_crypto::primitives::x25519::X25519Secret;
 use voicechat_crypto::ratchet::DoubleRatchetState;
-use voicechat_crypto::replay::{ReplayCache, ReplayKey};
 use voicechat_crypto::storage::{
     MemoryStorage, RollbackGuard, StateBlob, StorageEpoch, TransactionalStorage,
 };
@@ -64,19 +63,6 @@ fn rollback_of_stale_backup_detected() {
     let mut g = RollbackGuard::default();
     g.observe(StorageEpoch(10)).unwrap();
     assert!(g.observe(StorageEpoch(2)).is_err());
-}
-
-#[test]
-fn replay_cache_bounded() {
-    let mut cache = ReplayCache::new(8);
-    for i in 0..32u8 {
-        let _ = cache.check_and_insert(ReplayKey {
-            conversation_id: b"c".to_vec(),
-            sender_device_id: b"d".to_vec(),
-            message_id: vec![i],
-        });
-    }
-    assert!(cache.len() <= 8);
 }
 
 #[test]

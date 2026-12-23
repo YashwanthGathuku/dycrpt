@@ -1,4 +1,4 @@
-//! Continuous key agreement using ML-KEM-768 (full encaps/decaps per turn).
+//! Continuous key agreement using ML-KEM-1024 (full encaps/decaps per turn).
 //!
 //! This is a bandwidth-heavy CKA, not the sparse ML-KEM Braid. It produces
 //! matching shared secrets on both sides so Triple Ratchet can mix new PQ
@@ -6,7 +6,7 @@
 
 use crate::primitives::error::PrimitiveError;
 use crate::primitives::kem::{
-    MlKemPublic, MlKemSecret, MLKEM768_CIPHERTEXT_LEN, MLKEM768_PUBLIC_LEN, MLKEM768_SEED_LEN,
+    MlKemPublic, MlKemSecret, MLKEM1024_CIPHERTEXT_LEN, MLKEM1024_PUBLIC_LEN, MLKEM1024_SEED_LEN,
 };
 
 /// On-the-wire CKA message.
@@ -42,14 +42,14 @@ impl SckaMessage {
         }
         match data[0] {
             1 => {
-                if data.len() != 1 + MLKEM768_PUBLIC_LEN {
+                if data.len() != 1 + MLKEM1024_PUBLIC_LEN {
                     return Err(PrimitiveError::InvalidPublicKey);
                 }
                 let _ = MlKemPublic::from_bytes(&data[1..])?;
                 Ok(SckaMessage::EncapsulationKey(data[1..].to_vec()))
             }
             2 => {
-                if data.len() != 1 + MLKEM768_CIPHERTEXT_LEN {
+                if data.len() != 1 + MLKEM1024_CIPHERTEXT_LEN {
                     return Err(PrimitiveError::InvalidKemCiphertext);
                 }
                 Ok(SckaMessage::Ciphertext(data[1..].to_vec()))
@@ -140,12 +140,12 @@ impl MlKemCka {
         let has_dk = data[i];
         i += 1;
         let pending_dk = if has_dk == 1 {
-            if i + MLKEM768_SEED_LEN > data.len() {
+            if i + MLKEM1024_SEED_LEN > data.len() {
                 return Err(PrimitiveError::InvalidLength);
             }
-            let mut seed = [0u8; MLKEM768_SEED_LEN];
-            seed.copy_from_slice(&data[i..i + MLKEM768_SEED_LEN]);
-            i += MLKEM768_SEED_LEN;
+            let mut seed = [0u8; MLKEM1024_SEED_LEN];
+            seed.copy_from_slice(&data[i..i + MLKEM1024_SEED_LEN]);
+            i += MLKEM1024_SEED_LEN;
             Some(MlKemSecret::from_seed_bytes(seed))
         } else if has_dk == 0 {
             None
@@ -158,7 +158,7 @@ impl MlKemCka {
         let has_ek = data[i];
         i += 1;
         let remote_ek = if has_ek == 1 {
-            if i + MLKEM768_PUBLIC_LEN != data.len() {
+            if i + MLKEM1024_PUBLIC_LEN != data.len() {
                 return Err(PrimitiveError::InvalidLength);
             }
             Some(MlKemPublic::from_bytes(&data[i..])?)

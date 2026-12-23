@@ -956,8 +956,8 @@ mod tests {
     }
 
     #[test]
-    fn protocol_version_is_v2() {
-        assert_eq!(vc_protocol_version(), 2);
+    fn protocol_version_is_v3() {
+        assert_eq!(vc_protocol_version(), 3);
     }
 
     #[test]

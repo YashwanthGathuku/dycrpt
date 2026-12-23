@@ -8,7 +8,6 @@ use crate::fingerprint::{compute_fingerprint, IdentityMaterial, IdentityState, I
 
 use crate::primitives::x25519::{X25519Public, X25519Secret};
 use crate::ratchet::{DoubleRatchetState, Header, DEFAULT_MAX_SKIP};
-use crate::replay::{ReplayCache, ReplayKey};
 use crate::storage::{MemoryStorage, StateBlob, TransactionalStorage};
 
 /// Deterministic test RNG seed recording.
@@ -112,18 +111,6 @@ mod core_properties {
     }
 
     #[test]
-    fn replay_not_accepted_twice_by_cache() {
-        let mut cache = ReplayCache::new(64);
-        let key = ReplayKey {
-            conversation_id: b"c".to_vec(),
-            sender_device_id: b"d".to_vec(),
-            message_id: b"m".to_vec(),
-        };
-        assert_eq!(cache.check_and_insert(key.clone()).unwrap(), false);
-        assert_eq!(cache.check_and_insert(key).unwrap(), true);
-    }
-
-    #[test]
     fn identity_change_not_silent_success() {
         let a = identity(1);
         let b = identity(2);
@@ -190,15 +177,27 @@ mod adversarial {
     }
 
     #[test]
-    fn packet_duplication_second_delivery_replayed() {
-        let mut cache = ReplayCache::new(32);
-        let key = ReplayKey {
-            conversation_id: b"c".to_vec(),
-            sender_device_id: b"d".to_vec(),
-            message_id: b"dup".to_vec(),
-        };
-        assert!(!cache.check_and_insert(key.clone()).unwrap());
-        assert!(cache.check_and_insert(key).unwrap());
+    fn packet_duplication_second_delivery_refused() {
+        let bob_dh = X25519Secret::generate().unwrap();
+        let mut alice =
+            DoubleRatchetState::init_alice(&sk(14), &bob_dh.public_key(), DEFAULT_MAX_SKIP)
+                .unwrap();
+        let mut bob = DoubleRatchetState::init_bob(&sk(14), bob_dh, DEFAULT_MAX_SKIP);
+        let late = alice.encrypt(b"late", b"ad").unwrap();
+        let now = alice.encrypt(b"now", b"ad").unwrap();
+        for (h, c) in [&now, &late] {
+            bob.decrypt(h, c, b"ad").unwrap();
+        }
+        // In the current chain, and again after both sides have moved on.
+        for _ in 0..2 {
+            for (h, c) in [&now, &late] {
+                assert!(bob.decrypt(h, c, b"ad").is_err());
+            }
+            let (h, c) = bob.encrypt(b"reply", b"ad").unwrap();
+            alice.decrypt(&h, &c, b"ad").unwrap();
+            let (h, c) = alice.encrypt(b"next", b"ad").unwrap();
+            bob.decrypt(&h, &c, b"ad").unwrap();
+        }
     }
 
     #[test]
@@ -351,21 +350,6 @@ mod adversarial {
         assert_ne!(c1, c2);
         assert_eq!(bob.decrypt(&h1, &c1, b"ad").unwrap(), b"A");
         assert_eq!(bob.decrypt(&h2, &c2, b"ad").unwrap(), b"B");
-    }
-
-    #[test]
-    fn prekey_style_reuse_blocked_by_explicit_consumption_model() {
-        // One-time prekeys are distinct types; consumption is atomic via storage.
-        // Double consumption is a protocol/storage invariant tested at that layer.
-        // Here we assert the replay cache blocks duplicate message_ids.
-        let mut cache = ReplayCache::new(8);
-        let k = ReplayKey {
-            conversation_id: b"c".to_vec(),
-            sender_device_id: b"d".to_vec(),
-            message_id: b"opk-1".to_vec(),
-        };
-        assert!(!cache.check_and_insert(k.clone()).unwrap());
-        assert!(cache.check_and_insert(k).unwrap());
     }
 }
 

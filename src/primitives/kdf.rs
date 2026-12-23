@@ -12,7 +12,7 @@ use super::error::PrimitiveError;
 /// Frozen domain-separated labels used throughout VoiceChat crypto.
 ///
 /// These strings are part of the protocol definition. Changing any of them
-/// requires a protocol version bump.
+/// requires a protocol version bump. Version 3 moved from ML-KEM-768 to 1024.
 #[allow(non_snake_case)]
 pub mod LABELS {
     /// PQXDH handshake transcript / shared secret derivation.
@@ -27,8 +27,8 @@ pub mod LABELS {
     pub const DR_MESSAGE: &[u8] = b"VoiceChat/DR/v1/Message";
     /// Header key derivation (header encryption variant).
     pub const DR_HEADER: &[u8] = b"VoiceChat/DR/v1/Header";
-    /// Sparse Post-Quantum Ratchet epoch key.
-    pub const SPQR_EPOCH: &[u8] = b"VoiceChat/SPQR/v1/Epoch";
+    /// Sparse Post-Quantum Ratchet: next root key and both chain keys.
+    pub const SPQR_EPOCH: &[u8] = b"VoiceChat/SPQR/v2/Epoch";
     /// Triple Ratchet hybrid message-key combination.
     pub const TRIPLE_HYBRID: &[u8] = b"VoiceChat/Triple/v1/Hybrid";
     /// Attachment encryption (future use).
@@ -41,9 +41,9 @@ pub mod LABELS {
     pub const SESAME_SESSION: &[u8] = b"VoiceChat/Sesame/v1/Session";
     /// PQXDH HKDF info string as required by PQXDH Rev 3 §2.2:
     /// concatenation of implementer-defined parameter names separated by `_`.
-    pub const PQXDH_KDF_INFO: &[u8] = b"VoiceChat_CURVE25519_SHA-256_ML-KEM-768";
+    pub const PQXDH_KDF_INFO: &[u8] = b"VoiceChat_CURVE25519_SHA-256_ML-KEM-1024";
     /// ML-KEM Braid PROTOCOL_INFO (implementer-defined, spec §2.2).
-    pub const BRAID_PROTOCOL_INFO: &[u8] = b"VoiceChat_MLKEM768_SHA-256";
+    pub const BRAID_PROTOCOL_INFO: &[u8] = b"VoiceChat_MLKEM1024_SHA-256";
 }
 
 type HmacSha256 = Hmac<Sha256>;
@@ -115,7 +115,7 @@ pub fn sha256_parts(parts: &[&[u8]]) -> [u8; 32] {
 ///
 /// * IKM = F || KM  (F = 32 0xFF bytes for curve25519)
 /// * salt = 32 zero bytes (SHA-256 output length)
-/// * info = `VoiceChat_CURVE25519_SHA-256_ML-KEM-768`
+/// * info = `VoiceChat_CURVE25519_SHA-256_ML-KEM-1024`
 /// * output = 32 bytes
 pub fn pqxdh_kdf(km: &[u8]) -> Result<[u8; 32], PrimitiveError> {
     let mut ikm = Vec::with_capacity(32 + km.len());

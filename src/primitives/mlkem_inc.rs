@@ -1,4 +1,4 @@
-//! Incremental ML-KEM-768 Encaps1 / Encaps2 from FIPS 203 + Braid Rev 1 §1.2.
+//! Incremental ML-KEM-1024 Encaps1 / Encaps2 from FIPS 203 + Braid Rev 1 §1.2.
 //!
 //! Encaps1 uses only (ρ, H(ek)) to produce ct1 (u) and the FO shared secret.
 //! Encaps2 uses t̂ to produce ct2 (v). Concatenated ct1‖ct2 is a standard
@@ -11,19 +11,21 @@ use sha3::{
 use zeroize::{Zeroize, ZeroizeOnDrop};
 
 use super::error::PrimitiveError;
-use super::kem::{MLKEM768_CIPHERTEXT_LEN, MLKEM768_PUBLIC_LEN};
+use super::kem::{MLKEM1024_CIPHERTEXT_LEN, MLKEM1024_PUBLIC_LEN};
 use super::random::fill_random;
 
 pub const RHO_LEN: usize = 32;
 pub const HEK_LEN: usize = 32;
-pub const EK_VECTOR_LEN: usize = 1152;
-pub const CT1_LEN: usize = 960;
-pub const CT2_LEN: usize = 128;
+pub const EK_VECTOR_LEN: usize = 384 * K;
+pub const CT1_LEN: usize = U_LEN * K;
+pub const CT2_LEN: usize = N * DV as usize / 8;
 const Q: u32 = 3329;
 const N: usize = 256;
-const K: usize = 3;
-const DU: u32 = 10;
-const DV: u32 = 4;
+const K: usize = 4;
+const DU: u32 = 11;
+const DV: u32 = 5;
+/// One compressed polynomial of u.
+const U_LEN: usize = N * DU as usize / 8;
 
 #[derive(Clone, Zeroize, ZeroizeOnDrop)]
 pub struct EncapsSecret {
@@ -68,7 +70,7 @@ impl EncapsSecret {
 
 /// Split a FIPS 203 ek (t̂ ‖ ρ) into Braid header fields.
 /// Header = ρ ‖ SHA3-256(t̂ ‖ ρ) so Encaps1 has ρ and FIPS H(ek).
-pub fn header_from_ek(ek: &[u8; MLKEM768_PUBLIC_LEN]) -> ([u8; 64], [u8; EK_VECTOR_LEN]) {
+pub fn header_from_ek(ek: &[u8; MLKEM1024_PUBLIC_LEN]) -> ([u8; 64], [u8; EK_VECTOR_LEN]) {
     let mut t = [0u8; EK_VECTOR_LEN];
     t.copy_from_slice(&ek[..EK_VECTOR_LEN]);
     let mut rho = [0u8; 32];
@@ -121,7 +123,7 @@ pub fn encaps2(secret: &EncapsSecret, ek_vector: &[u8]) -> Result<[u8; CT2_LEN],
     if ek_vector.len() != EK_VECTOR_LEN {
         return Err(PrimitiveError::InvalidLength);
     }
-    let mut ek = [0u8; MLKEM768_PUBLIC_LEN];
+    let mut ek = [0u8; MLKEM1024_PUBLIC_LEN];
     ek[..EK_VECTOR_LEN].copy_from_slice(ek_vector);
     ek[EK_VECTOR_LEN..].copy_from_slice(&secret.rho);
     if sha3_256(&ek) != secret.hek {
@@ -130,8 +132,8 @@ pub fn encaps2(secret: &EncapsSecret, ek_vector: &[u8]) -> Result<[u8; CT2_LEN],
     pke_encrypt_ct2(ek_vector, &secret.coins, &secret.m)
 }
 
-pub fn join_ct(ct1: &[u8; CT1_LEN], ct2: &[u8; CT2_LEN]) -> [u8; MLKEM768_CIPHERTEXT_LEN] {
-    let mut out = [0u8; MLKEM768_CIPHERTEXT_LEN];
+pub fn join_ct(ct1: &[u8; CT1_LEN], ct2: &[u8; CT2_LEN]) -> [u8; MLKEM1024_CIPHERTEXT_LEN] {
+    let mut out = [0u8; MLKEM1024_CIPHERTEXT_LEN];
     out[..CT1_LEN].copy_from_slice(ct1);
     out[CT1_LEN..].copy_from_slice(ct2);
     out
@@ -353,7 +355,7 @@ fn sample_vec_cbd(coins: &[u8; 32], start_n: u8) -> [[u16; N]; K] {
 }
 
 fn compress(x: u16, d: u32) -> u16 {
-    // Match ml-kem 0.3.2 (FIPS 203 eq. 4.5 via 34-bit reciprocal), so
+    // Match ml-kem 0.3 (FIPS 203 eq. 4.7 via 34-bit reciprocal), so
     // Encaps1‖Encaps2 ciphertext is bit-identical to official Encrypt
     // and Decaps FO comparison always accepts.
     const DIV_SHIFT: u32 = 34;
@@ -432,7 +434,7 @@ fn pke_encrypt_ct1(
             *c_t = compress(*u_t, DU);
         }
         let enc = byte_encode_d(&c, DU);
-        packed[i * 320..(i + 1) * 320].copy_from_slice(&enc);
+        packed[i * U_LEN..(i + 1) * U_LEN].copy_from_slice(&enc);
     }
     Ok(packed)
 }
@@ -484,6 +486,22 @@ mod tests {
     use super::*;
     use crate::primitives::kem::MlKemSecret;
 
+    /// The reciprocal stands in for a division. Compare it with the formula
+    /// itself, round(2^d / q * x) mod 2^d, for every input there is.
+    #[test]
+    fn compress_equals_exact_rounding_everywhere() {
+        for d in [1, DV, DU] {
+            for x in 0..Q {
+                let exact = ((u64::from(x) << (d + 1)) + u64::from(Q)) / (2 * u64::from(Q));
+                assert_eq!(
+                    u64::from(compress(x as u16, d)),
+                    exact % (1 << d),
+                    "{x} {d}"
+                );
+            }
+        }
+    }
+
     #[test]
     fn encaps1_encaps2_decaps_matches_mlkem() {
         let (sk, pk) = MlKemSecret::generate().unwrap();
@@ -496,7 +514,7 @@ mod tests {
         let joined = join_ct(&ct1, &ct2);
 
         use ml_kem::array::Array;
-        use ml_kem::ml_kem_768::EncapsulationKey;
+        use ml_kem::ml_kem_1024::EncapsulationKey;
         let arr = Array::try_from(pk.as_bytes().as_slice()).unwrap();
         let ek = EncapsulationKey::new(&arr).unwrap();
         let m_arr: ml_kem::B32 = m.into();
@@ -523,7 +541,7 @@ mod tests {
             let ct2 = encaps2(&sec, &t).unwrap();
             let joined = join_ct(&ct1, &ct2);
             use ml_kem::array::Array;
-            use ml_kem::ml_kem_768::EncapsulationKey;
+            use ml_kem::ml_kem_1024::EncapsulationKey;
             let arr = Array::try_from(pk.as_bytes().as_slice()).unwrap();
             let ek = EncapsulationKey::new(&arr).unwrap();
             let m_arr: ml_kem::B32 = m.into();

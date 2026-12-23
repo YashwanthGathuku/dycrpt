@@ -7,10 +7,14 @@
 //! it authenticates protocol/profile/session-routing metadata and separates the
 //! local session handle from the shared network session tag. Existing v1 live
 //! sessions must be re-handshaken rather than silently upgraded.
+//!
+//! Protocol v3 replaces ML-KEM-768 with ML-KEM-1024 and gives the quantum-safe
+//! ratchet one key chain per direction and epoch. It is incompatible with v2,
+//! on the wire and in storage, so devices need new prekeys and sessions.
 
 use crate::primitives::error::PrimitiveError;
 
-pub const PROTOCOL_VERSION: u16 = 2;
+pub const PROTOCOL_VERSION: u16 = 3;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 #[repr(u8)]
@@ -137,7 +141,7 @@ mod tests {
 
     #[test]
     fn protocol_version_is_hardened_v2() {
-        assert_eq!(PROTOCOL_VERSION, 2);
+        assert_eq!(PROTOCOL_VERSION, 3);
     }
 
     #[test]

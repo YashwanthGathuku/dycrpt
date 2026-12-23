@@ -10,10 +10,10 @@ use crate::primitives::error::PrimitiveError;
 use crate::primitives::kdf::{hkdf_extract_expand, LABELS};
 use crate::primitives::x25519::{X25519Public, X25519Secret};
 use crate::ratchet::braid::rs::CHUNK_WIRE;
-use crate::ratchet::braid::{BraidMessage, BraidScka, BraidType};
-use crate::ratchet::spqr::{SpqrState, SPQR_MAX_SKIP_EPOCHS};
-use crate::ratchet::{DoubleRatchetState, Header, DEFAULT_MAX_SKIP};
-use zeroize::Zeroize;
+use crate::ratchet::braid::{sending_epoch, BraidMessage, BraidScka};
+use crate::ratchet::spqr::{Direction, SpqrState};
+use crate::ratchet::{take, DoubleRatchetState, Header, DEFAULT_MAX_SKIP};
+use zeroize::{Zeroize, Zeroizing};
 
 const MAX_TRIPLE_COMPONENT: usize = 1024 * 1024;
 const MAX_TRIPLE_STATE: usize = 3 * MAX_TRIPLE_COMPONENT + 12;
@@ -23,80 +23,32 @@ const MAX_SCKA_HEADER_BLOB: usize = 9 + CHUNK_WIRE;
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct TripleHeader {
     pub classical: Header,
-    pub pq_epoch: u32,
+    /// Number of the message in its quantum-safe chain. The Braid message
+    /// names the epoch of that chain.
     pub pq_n: u32,
-    pub scka: Option<BraidMessage>,
+    pub scka: BraidMessage,
 }
 
 impl TripleHeader {
     pub fn encode(&self) -> Vec<u8> {
         let mut out = self.classical.encode();
-        out.extend_from_slice(&self.pq_epoch.to_le_bytes());
         out.extend_from_slice(&self.pq_n.to_le_bytes());
-        match &self.scka {
-            None => out.push(0),
-            Some(message) => {
-                let blob = message.encode();
-                out.push(1);
-                out.extend_from_slice(&(blob.len() as u16).to_le_bytes());
-                out.extend_from_slice(&blob);
-            }
-        }
+        out.extend_from_slice(&self.scka.encode());
         out
     }
 
     pub fn decode(data: &[u8]) -> Result<Self, PrimitiveError> {
-        // Canonical v2 representation always carries the explicit option tag.
-        if data.len() < 49 {
+        if data.len() < 44 || data.len() > 44 + MAX_SCKA_HEADER_BLOB {
             return Err(PrimitiveError::InvalidLength);
         }
-        let classical = Header::decode(&data[..40])?;
-        let pq_epoch = u32::from_le_bytes(data[40..44].try_into().unwrap());
-        let pq_n = u32::from_le_bytes(data[44..48].try_into().unwrap());
-        let scka = match data[48] {
-            0 => {
-                if data.len() != 49 {
-                    return Err(PrimitiveError::InvalidLength);
-                }
-                None
-            }
-            1 => {
-                if data.len() < 51 {
-                    return Err(PrimitiveError::InvalidLength);
-                }
-                let len = u16::from_le_bytes(data[49..51].try_into().unwrap()) as usize;
-                if len > MAX_SCKA_HEADER_BLOB || data.len() != 51 + len {
-                    return Err(PrimitiveError::LimitExceeded);
-                }
-                let message = BraidMessage::decode(&data[51..])?;
-                validate_braid_message(&message)?;
-                Some(message)
-            }
-            _ => return Err(PrimitiveError::InvalidLength),
-        };
+        let scka = BraidMessage::decode(&data[44..])?;
+        sending_epoch(&scka)?;
         Ok(Self {
-            classical,
-            pq_epoch,
-            pq_n,
+            classical: Header::decode(&data[..40])?,
+            pq_n: u32::from_le_bytes(data[40..44].try_into().unwrap()),
             scka,
         })
     }
-}
-
-fn validate_braid_message(message: &BraidMessage) -> Result<(), PrimitiveError> {
-    match message.typ {
-        BraidType::None | BraidType::Ct1Ack => {
-            if !message.data.is_empty() {
-                return Err(PrimitiveError::InvalidLength);
-            }
-        }
-        _ => {
-            if message.data.len() != CHUNK_WIRE {
-                return Err(PrimitiveError::InvalidLength);
-            }
-        }
-    }
-    Ok(())
 }
 
 pub struct TripleRatchetState {
@@ -126,8 +78,7 @@ impl TripleRatchetState {
         let result = (|| {
             let classical =
                 DoubleRatchetState::init_alice(&sk_ec, bob_dh_public, DEFAULT_MAX_SKIP)?;
-            let mut spqr = SpqrState::init(&sk_pq, SPQR_MAX_SKIP_EPOCHS);
-            spqr.advance_epoch(&sk_pq)?;
+            let spqr = SpqrState::init(&sk_pq, Direction::A2B, DEFAULT_MAX_SKIP)?;
             let braid = BraidScka::init_alice(&sk_pq)?;
             Ok(Self {
                 classical,
@@ -144,8 +95,7 @@ impl TripleRatchetState {
         let (mut sk_ec, mut sk_pq) = Self::split_sk(sk)?;
         let result = (|| {
             let classical = DoubleRatchetState::init_bob(&sk_ec, bob_dh_keypair, DEFAULT_MAX_SKIP);
-            let mut spqr = SpqrState::init(&sk_pq, SPQR_MAX_SKIP_EPOCHS);
-            spqr.advance_epoch(&sk_pq)?;
+            let spqr = SpqrState::init(&sk_pq, Direction::B2A, DEFAULT_MAX_SKIP)?;
             let braid = BraidScka::init_bob(&sk_pq)?;
             Ok(Self {
                 classical,
@@ -158,40 +108,31 @@ impl TripleRatchetState {
         result
     }
 
+    /// Encrypt under the hybrid message key. State is unchanged on failure.
     pub fn encrypt(
         &mut self,
         plaintext: &[u8],
         ad: &[u8],
     ) -> Result<(TripleHeader, Vec<u8>), PrimitiveError> {
-        let (scka_msg, _send_epoch, new_ss) = self.braid.send()?;
-        if let Some(output) = new_ss {
-            self.spqr.advance_epoch(&output.key)?;
+        let mut next = self.clone_for_trial();
+        let (scka, made) = next.braid.send()?;
+        if let Some(output) = made {
+            next.spqr.add_epoch(output.epoch, &output.key)?;
         }
-        let (classical_header, mut ec_mk) = self.classical.send_message_key()?;
-        let (pq_epoch, pq_n, mut pq_mk) = self.spqr.send_key()?;
-        let hybrid_result = kdf_hybrid(&ec_mk, &pq_mk);
-        ec_mk.zeroize();
-        pq_mk.zeroize();
-        let mut hybrid_mk = hybrid_result?;
+        let (classical, ec_mk) = next.classical.send_message_key()?;
+        let ec_mk = Zeroizing::new(ec_mk);
+        let (pq_n, pq_mk) = next.spqr.send_key(sending_epoch(&scka)?)?;
+        let pq_mk = Zeroizing::new(pq_mk);
 
         let header = TripleHeader {
-            classical: classical_header,
-            pq_epoch,
+            classical,
             pq_n,
-            scka: Some(scka_msg),
+            scka,
         };
-        let associated = concat_triple_ad(ad, &header);
-        let key_nonce = aead_from_hybrid(&hybrid_mk);
-        let (key, nonce) = match key_nonce {
-            Ok(v) => v,
-            Err(err) => {
-                hybrid_mk.zeroize();
-                return Err(err);
-            }
-        };
-        let ciphertext_result = aead::seal(&key, &nonce, plaintext, &associated);
-        hybrid_mk.zeroize();
-        let ciphertext = ciphertext_result?;
+        let hybrid_mk = Zeroizing::new(kdf_hybrid(&ec_mk, &pq_mk)?);
+        let (key, nonce) = aead_from_hybrid(&hybrid_mk)?;
+        let ciphertext = aead::seal(&key, &nonce, plaintext, &concat_triple_ad(ad, &header))?;
+        *self = next;
         Ok((header, ciphertext))
     }
 
@@ -202,59 +143,19 @@ impl TripleRatchetState {
         ciphertext: &[u8],
         ad: &[u8],
     ) -> Result<Vec<u8>, PrimitiveError> {
-        let mut trial_c = self.classical.clone_for_trial();
-        let mut trial_s = self.spqr.clone_for_trial();
-        let mut trial_b = self.braid.clone();
-        let mut pending_scka: Option<[u8; 32]> = None;
-        if let Some(ref message) = header.scka {
-            validate_braid_message(message)?;
-            let (_, output) = trial_b.receive(message)?;
-            if let Some(output) = output {
-                if trial_s.receiving_epoch() != Some(header.pq_epoch) {
-                    trial_s.advance_epoch(&output.key)?;
-                } else {
-                    pending_scka = Some(output.key);
-                }
-            }
+        let mut next = self.clone_for_trial();
+        let ec_mk = Zeroizing::new(next.classical.receive_message_key(&header.classical)?);
+        // This message may complete the secret of a new epoch. Its own key
+        // still belongs to the one before.
+        if let Some(output) = next.braid.receive(&header.scka)? {
+            next.spqr.add_epoch(output.epoch, &output.key)?;
         }
-
-        let mut ec_mk = trial_c.receive_message_key(&header.classical)?;
-        let mut pq_mk = trial_s.receive_key(header.pq_epoch, header.pq_n)?;
-        let hybrid_result = kdf_hybrid(&ec_mk, &pq_mk);
-        ec_mk.zeroize();
-        pq_mk.zeroize();
-        let mut hybrid_mk = hybrid_result?;
-        let associated = concat_triple_ad(ad, header);
-        let key_nonce = aead_from_hybrid(&hybrid_mk);
-        let (key, nonce) = match key_nonce {
-            Ok(v) => v,
-            Err(err) => {
-                hybrid_mk.zeroize();
-                if let Some(mut pending) = pending_scka {
-                    pending.zeroize();
-                }
-                return Err(err);
-            }
-        };
-        let plaintext_result = aead::open(&key, &nonce, ciphertext, &associated);
-        hybrid_mk.zeroize();
-        let plaintext = match plaintext_result {
-            Ok(value) => value,
-            Err(err) => {
-                if let Some(mut pending) = pending_scka {
-                    pending.zeroize();
-                }
-                return Err(err);
-            }
-        };
-        if let Some(mut pending) = pending_scka {
-            let advance_result = trial_s.advance_epoch(&pending);
-            pending.zeroize();
-            advance_result?;
-        }
-        self.classical = trial_c;
-        self.spqr = trial_s;
-        self.braid = trial_b;
+        let epoch = sending_epoch(&header.scka)?;
+        let pq_mk = Zeroizing::new(next.spqr.receive_key(epoch, header.pq_n)?);
+        let hybrid_mk = Zeroizing::new(kdf_hybrid(&ec_mk, &pq_mk)?);
+        let (key, nonce) = aead_from_hybrid(&hybrid_mk)?;
+        let plaintext = aead::open(&key, &nonce, ciphertext, &concat_triple_ad(ad, header))?;
+        *self = next;
         Ok(plaintext)
     }
 
@@ -265,7 +166,7 @@ impl TripleRatchetState {
     pub fn clone_for_trial(&self) -> Self {
         Self {
             classical: self.classical.clone_for_trial(),
-            spqr: self.spqr.clone_for_trial(),
+            spqr: self.spqr.clone(),
             braid: self.braid.clone(),
         }
     }
@@ -292,10 +193,9 @@ impl TripleRatchetState {
         if i != data.len() {
             return Err(PrimitiveError::InvalidLength);
         }
-        validate_braid_state_blob(braid_blob)?;
         Ok(Self {
             classical: DoubleRatchetState::deserialize(classical_blob, max_skip)?,
-            spqr: SpqrState::deserialize(spqr_blob)?,
+            spqr: SpqrState::deserialize(spqr_blob, max_skip)?,
             braid: BraidScka::deserialize(braid_blob)?,
         })
     }
@@ -317,33 +217,6 @@ fn read_component<'a>(
         return Err(PrimitiveError::LimitExceeded);
     }
     take(data, i, len)
-}
-
-fn take<'a>(data: &'a [u8], i: &mut usize, len: usize) -> Result<&'a [u8], PrimitiveError> {
-    let end = i.checked_add(len).ok_or(PrimitiveError::LimitExceeded)?;
-    if end > data.len() {
-        return Err(PrimitiveError::InvalidLength);
-    }
-    let out = &data[*i..end];
-    *i = end;
-    Ok(out)
-}
-
-fn validate_braid_state_blob(data: &[u8]) -> Result<(), PrimitiveError> {
-    if data.len() < 8 || data.len() > MAX_BRAID_STATE {
-        return Err(PrimitiveError::LimitExceeded);
-    }
-    match &data[..8] {
-        b"VCBRAID1" | b"VCBRAID2" => {
-            // Historical compact form is exactly magic + epoch + auth + bool.
-            if data.len() != 81 || !matches!(data[80], 0 | 1) {
-                return Err(PrimitiveError::InvalidLength);
-            }
-        }
-        b"VCBRAID3" => {}
-        _ => return Err(PrimitiveError::InvalidLength),
-    }
-    Ok(())
 }
 
 fn kdf_hybrid(classical_mk: &[u8; 32], pq_mk: &[u8; 32]) -> Result<[u8; 32], PrimitiveError> {
@@ -425,16 +298,42 @@ mod tests {
     }
 
     #[test]
-    fn header_rejects_noncanonical_implicit_none() {
+    fn header_length_and_epoch_are_strict() {
         let sk = [1u8; 32];
         let bob_dh = X25519Secret::generate().unwrap();
         let mut alice = TripleRatchetState::init_alice(&sk, &bob_dh.public_key()).unwrap();
-        let (mut header, _) = alice.encrypt(b"x", b"").unwrap();
-        header.scka = None;
-        let mut encoded = header.encode();
-        encoded.pop();
-        assert_eq!(encoded.len(), 48);
-        assert!(TripleHeader::decode(&encoded).is_err());
+        let encoded = alice.encrypt(b"x", b"").unwrap().0.encode();
+        assert_eq!(encoded.len(), 44 + MAX_SCKA_HEADER_BLOB);
+        assert!(TripleHeader::decode(&encoded[..encoded.len() - 1]).is_err());
+        assert!(TripleHeader::decode(&[&encoded[..], &[0]].concat()).is_err());
+        let mut epoch_zero = encoded;
+        epoch_zero[44..52].fill(0);
+        assert!(TripleHeader::decode(&epoch_zero).is_err());
+    }
+
+    /// A forged or damaged message must leave all three parts untouched, also
+    /// when it claims to complete an epoch.
+    #[test]
+    fn a_refused_message_changes_nothing() {
+        let sk = [2u8; 32];
+        let bob_dh = X25519Secret::generate().unwrap();
+        let mut alice = TripleRatchetState::init_alice(&sk, &bob_dh.public_key()).unwrap();
+        let mut bob = TripleRatchetState::init_bob(&sk, bob_dh).unwrap();
+        for i in 0..260 {
+            let (from, to) = if i % 2 == 0 {
+                (&mut alice, &mut bob)
+            } else {
+                (&mut bob, &mut alice)
+            };
+            let (header, mut ciphertext) = from.encrypt(b"text", b"ad").unwrap();
+            let before = to.serialize();
+            ciphertext[0] ^= 1;
+            assert!(to.decrypt(&header, &ciphertext, b"ad").is_err());
+            assert_eq!(to.serialize(), before);
+            ciphertext[0] ^= 1;
+            assert_eq!(to.decrypt(&header, &ciphertext, b"ad").unwrap(), b"text");
+        }
+        assert!(alice.spqr.newest() >= 2, "no epoch was completed");
     }
 
     #[test]
@@ -462,14 +361,5 @@ mod tests {
         blob.extend_from_slice(&0u32.to_le_bytes());
         blob.extend_from_slice(&0u32.to_le_bytes());
         assert!(TripleRatchetState::deserialize(&blob, DEFAULT_MAX_SKIP).is_err());
-    }
-
-    #[test]
-    fn old_compact_braid_boolean_is_strict() {
-        let mut blob = b"VCBRAID2".to_vec();
-        blob.extend_from_slice(&1u64.to_le_bytes());
-        blob.extend_from_slice(&[0u8; 64]);
-        blob.push(2);
-        assert!(validate_braid_state_blob(&blob).is_err());
     }
 }

@@ -11,12 +11,12 @@ pub mod braid;
 pub mod header_encrypt;
 #[cfg(feature = "hybrid")]
 pub mod scka;
+pub(crate) mod skipped;
 #[cfg(feature = "hybrid")]
 pub mod spqr;
 #[cfg(feature = "hybrid")]
 pub mod triple;
 
-use std::collections::HashMap;
 use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
 
 use crate::primitives::aead::{self, AeadKey};
@@ -24,7 +24,15 @@ use crate::primitives::error::PrimitiveError;
 use crate::primitives::kdf::{hkdf_extract_expand, LABELS};
 use crate::primitives::x25519::{X25519Public, X25519Secret};
 
-pub const DEFAULT_MAX_SKIP: u32 = 1000;
+pub use skipped::MAX_STORED as MAX_STORED_SKIPPED_KEYS;
+use skipped::{Pending, SkippedKeys};
+
+/// How many messages in a row may be lost. The keys of at most
+/// [`MAX_STORED_SKIPPED_KEYS`] of them are kept for a late arrival.
+///
+/// Each step costs about 1 µs on a desktop CPU, so a forged message can cause
+/// some 20 ms of work before it is refused.
+pub const DEFAULT_MAX_SKIP: u32 = 20_000;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Header {
@@ -56,8 +64,6 @@ impl Header {
     }
 }
 
-type SkipKey = ([u8; 32], u32);
-
 #[derive(Zeroize, ZeroizeOnDrop)]
 pub struct DoubleRatchetState {
     dhs: Option<X25519Secret>,
@@ -69,49 +75,9 @@ pub struct DoubleRatchetState {
     ns: u32,
     nr: u32,
     pn: u32,
-    mkskipped: SkippedKeys,
+    /// Keyed by the peer's ratchet key.
+    mkskipped: SkippedKeys<[u8; 32]>,
     max_skip: u32,
-}
-
-#[derive(Clone, Default)]
-struct SkippedKeys(HashMap<SkipKey, [u8; 32]>);
-
-impl Zeroize for SkippedKeys {
-    fn zeroize(&mut self) {
-        for mk in self.0.values_mut() {
-            mk.zeroize();
-        }
-        self.0.clear();
-    }
-}
-
-impl Drop for SkippedKeys {
-    fn drop(&mut self) {
-        self.zeroize();
-    }
-}
-
-impl SkippedKeys {
-    fn remove(&mut self, key: &SkipKey) -> Option<[u8; 32]> {
-        self.0.remove(key)
-    }
-
-    fn insert_unique(&mut self, key: SkipKey, mut mk: [u8; 32]) -> Result<(), PrimitiveError> {
-        if self.0.contains_key(&key) {
-            mk.zeroize();
-            return Err(PrimitiveError::Internal);
-        }
-        self.0.insert(key, mk);
-        Ok(())
-    }
-
-    fn len(&self) -> usize {
-        self.0.len()
-    }
-
-    fn iter(&self) -> impl Iterator<Item = (&SkipKey, &[u8; 32])> {
-        self.0.iter()
-    }
 }
 
 #[derive(Zeroize, ZeroizeOnDrop)]
@@ -141,20 +107,6 @@ impl RatchetScalarSnapshot {
             ns: state.ns,
             nr: state.nr,
             pn: state.pn,
-        }
-    }
-}
-
-#[derive(Default)]
-struct SkippedMutationJournal {
-    inserted: Vec<SkipKey>,
-    removed: Option<(SkipKey, [u8; 32])>,
-}
-
-impl Drop for SkippedMutationJournal {
-    fn drop(&mut self) {
-        if let Some((_, mut mk)) = self.removed.take() {
-            mk.zeroize();
         }
     }
 }
@@ -243,27 +195,17 @@ impl DoubleRatchetState {
         ad: &[u8],
     ) -> Result<Vec<u8>, PrimitiveError> {
         let snapshot = RatchetScalarSnapshot::capture(self);
-        let mut journal = SkippedMutationJournal::default();
-        let mut mk = match self.ratchet_receive_key_journaled(header, &mut journal) {
-            Ok(mk) => mk,
-            Err(error) => {
-                self.rollback_receive(&snapshot, &mut journal)?;
-                return Err(error);
-            }
-        };
-        let associated = concat_ad(ad, header);
-        let plaintext = match aead_from_mk(&mk) {
-            Ok((key, nonce)) => aead::open(&key, &nonce, ciphertext, &associated),
-            Err(error) => Err(error),
-        };
-        mk.zeroize();
-        match plaintext {
-            Ok(plaintext) => Ok(plaintext),
-            Err(error) => {
-                self.rollback_receive(&snapshot, &mut journal)?;
-                Err(error)
-            }
+        let result = self.receive_key(header).and_then(|(mk, pending)| {
+            let mk = Zeroizing::new(mk);
+            let (key, nonce) = aead_from_mk(&mk)?;
+            let plaintext = aead::open(&key, &nonce, ciphertext, &concat_ad(ad, header))?;
+            self.mkskipped.commit(pending)?;
+            Ok(plaintext)
+        });
+        if result.is_err() {
+            self.restore_scalars(&snapshot);
         }
+        result
     }
 
     /// Derive a sending message key transactionally for Triple Ratchet.
@@ -297,14 +239,14 @@ impl DoubleRatchetState {
     /// Derive a receiving message key transactionally for Triple Ratchet.
     pub fn receive_message_key(&mut self, header: &Header) -> Result<[u8; 32], PrimitiveError> {
         let snapshot = RatchetScalarSnapshot::capture(self);
-        let mut journal = SkippedMutationJournal::default();
-        match self.ratchet_receive_key_journaled(header, &mut journal) {
-            Ok(mk) => Ok(mk),
-            Err(error) => {
-                self.rollback_receive(&snapshot, &mut journal)?;
-                Err(error)
-            }
+        let result = self.receive_key(header).and_then(|(mk, pending)| {
+            self.mkskipped.commit(pending)?;
+            Ok(mk)
+        });
+        if result.is_err() {
+            self.restore_scalars(&snapshot);
         }
+        result
     }
 
     fn ratchet_send_key(&mut self) -> Result<(u32, [u8; 32]), PrimitiveError> {
@@ -317,33 +259,36 @@ impl DoubleRatchetState {
         Ok((ns, mk))
     }
 
-    fn ratchet_receive_key_journaled(
+    /// Finds the key for a header that is not authenticated yet. The caller
+    /// commits the pending keys, or restores the scalars on failure.
+    fn receive_key(
         &mut self,
         header: &Header,
-        journal: &mut SkippedMutationJournal,
-    ) -> Result<[u8; 32], PrimitiveError> {
-        let skipped_key = (header.dh.to_bytes(), header.n);
-        if let Some(mk) = self.mkskipped.remove(&skipped_key) {
-            journal.removed = Some((skipped_key, mk));
-            return Ok(mk);
+    ) -> Result<([u8; 32], Pending<[u8; 32]>), PrimitiveError> {
+        let mut pending = Pending::new();
+        let chain = header.dh.to_bytes();
+        if let Some(mk) = self.mkskipped.find(chain, header.n, &mut pending) {
+            return Ok((mk, pending));
         }
-        if self.dhr.map(|dh| dh.to_bytes()) != Some(header.dh.to_bytes()) {
-            self.skip_message_keys_journaled(header.pn, journal)?;
+        if self.dhr.map(|dh| dh.to_bytes()) != Some(chain) {
+            self.skip_message_keys(header.pn, &mut pending)?;
             self.dh_ratchet(header)?;
+        } else if self.ckr.is_some() && header.n < self.nr {
+            return Err(PrimitiveError::KeyUsed);
         }
-        self.skip_message_keys_journaled(header.n, journal)?;
+        self.skip_message_keys(header.n, &mut pending)?;
         let ckr = self.ckr.ok_or(PrimitiveError::Internal)?;
         let next_nr = checked_inc(self.nr)?;
         let (new_ckr, mk) = kdf_ck(&ckr)?;
         self.ckr = Some(new_ckr);
         self.nr = next_nr;
-        Ok(mk)
+        Ok((mk, pending))
     }
 
-    fn skip_message_keys_journaled(
+    fn skip_message_keys(
         &mut self,
         until: u32,
-        journal: &mut SkippedMutationJournal,
+        pending: &mut Pending<[u8; 32]>,
     ) -> Result<(), PrimitiveError> {
         let limit = self
             .nr
@@ -353,16 +298,11 @@ impl DoubleRatchetState {
             return Err(PrimitiveError::LimitExceeded);
         }
         if let Some(mut ckr) = self.ckr {
+            let chain = self.dhr.ok_or(PrimitiveError::Internal)?.to_bytes();
             while self.nr < until {
-                if self.mkskipped.len() as u32 >= self.max_skip {
-                    return Err(PrimitiveError::LimitExceeded);
-                }
                 let next_nr = checked_inc(self.nr)?;
                 let (new_ckr, mk) = kdf_ck(&ckr)?;
-                let dhr = self.dhr.ok_or(PrimitiveError::Internal)?;
-                let key = (dhr.to_bytes(), self.nr);
-                self.mkskipped.insert_unique(key, mk)?;
-                journal.inserted.push(key);
+                pending.push(chain, self.nr, mk);
                 ckr = new_ckr;
                 self.nr = next_nr;
             }
@@ -394,21 +334,7 @@ impl DoubleRatchetState {
         Ok(())
     }
 
-    fn rollback_receive(
-        &mut self,
-        snapshot: &RatchetScalarSnapshot,
-        journal: &mut SkippedMutationJournal,
-    ) -> Result<(), PrimitiveError> {
-        for key in journal.inserted.drain(..).rev() {
-            let mut mk = self
-                .mkskipped
-                .remove(&key)
-                .ok_or(PrimitiveError::Internal)?;
-            mk.zeroize();
-        }
-        if let Some((key, mk)) = journal.removed.take() {
-            self.mkskipped.insert_unique(key, mk)?;
-        }
+    fn restore_scalars(&mut self, snapshot: &RatchetScalarSnapshot) {
         self.dhs = snapshot
             .dhs
             .as_ref()
@@ -420,7 +346,6 @@ impl DoubleRatchetState {
         self.ns = snapshot.ns;
         self.nr = snapshot.nr;
         self.pn = snapshot.pn;
-        Ok(())
     }
 
     pub fn clone_for_trial(&self) -> Self {
@@ -464,16 +389,7 @@ impl DoubleRatchetState {
         out.extend_from_slice(&self.nr.to_le_bytes());
         out.extend_from_slice(&self.pn.to_le_bytes());
         out.extend_from_slice(&self.max_skip.to_le_bytes());
-        let mut skipped: Vec<(SkipKey, [u8; 32])> =
-            self.mkskipped.iter().map(|(key, mk)| (*key, *mk)).collect();
-        skipped.sort_unstable_by(|a, b| a.0.cmp(&b.0));
-        out.extend_from_slice(&(skipped.len() as u32).to_le_bytes());
-        for ((pk, n), mut mk) in skipped {
-            out.extend_from_slice(&pk);
-            out.extend_from_slice(&n.to_le_bytes());
-            out.extend_from_slice(&mk);
-            mk.zeroize();
-        }
+        self.mkskipped.write(&mut out);
         out
     }
 
@@ -495,25 +411,7 @@ impl DoubleRatchetState {
         if stored_max != max_skip {
             return Err(PrimitiveError::InvalidLength);
         }
-        let count = read_u32(data, &mut i)? as usize;
-        if count > max_skip as usize {
-            return Err(PrimitiveError::LimitExceeded);
-        }
-        let needed = count.checked_mul(68).ok_or(PrimitiveError::LimitExceeded)?;
-        if data.len().saturating_sub(i) != needed {
-            return Err(PrimitiveError::InvalidLength);
-        }
-        let mut mkskipped = SkippedKeys::default();
-        for _ in 0..count {
-            let mut pk = [0u8; 32];
-            pk.copy_from_slice(take(data, &mut i, 32)?);
-            let n = read_u32(data, &mut i)?;
-            let mut mk = [0u8; 32];
-            mk.copy_from_slice(take(data, &mut i, 32)?);
-            if mkskipped.insert_unique((pk, n), mk).is_err() {
-                return Err(PrimitiveError::InvalidLength);
-            }
-        }
+        let mkskipped = SkippedKeys::read(data, &mut i)?;
         if i != data.len() {
             return Err(PrimitiveError::InvalidLength);
         }
@@ -536,7 +434,11 @@ impl DoubleRatchetState {
     }
 }
 
-fn take<'a>(data: &'a [u8], i: &mut usize, n: usize) -> Result<&'a [u8], PrimitiveError> {
+pub(crate) fn take<'a>(
+    data: &'a [u8],
+    i: &mut usize,
+    n: usize,
+) -> Result<&'a [u8], PrimitiveError> {
     let end = i.checked_add(n).ok_or(PrimitiveError::LimitExceeded)?;
     if end > data.len() {
         return Err(PrimitiveError::InvalidLength);
@@ -546,11 +448,11 @@ fn take<'a>(data: &'a [u8], i: &mut usize, n: usize) -> Result<&'a [u8], Primiti
     Ok(out)
 }
 
-fn read_u32(data: &[u8], i: &mut usize) -> Result<u32, PrimitiveError> {
+pub(crate) fn read_u32(data: &[u8], i: &mut usize) -> Result<u32, PrimitiveError> {
     Ok(u32::from_le_bytes(take(data, i, 4)?.try_into().unwrap()))
 }
 
-fn write_opt32(out: &mut Vec<u8>, value: Option<&[u8; 32]>) {
+pub(crate) fn write_opt32(out: &mut Vec<u8>, value: Option<&[u8; 32]>) {
     match value {
         Some(value) => {
             out.push(1);
@@ -560,7 +462,7 @@ fn write_opt32(out: &mut Vec<u8>, value: Option<&[u8; 32]>) {
     }
 }
 
-fn read_opt32(data: &[u8], i: &mut usize) -> Result<Option<[u8; 32]>, PrimitiveError> {
+pub(crate) fn read_opt32(data: &[u8], i: &mut usize) -> Result<Option<[u8; 32]>, PrimitiveError> {
     match take(data, i, 1)?[0] {
         0 => Ok(None),
         1 => {
@@ -653,25 +555,6 @@ mod tests {
     // in `.cargo/mutants.toml` with a justification rather than "killed"
     // by a test that would be undefined behaviour.
     // ---------------------------------------------------------------
-
-    /// Kills: `SkippedKeys::zeroize -> ()`.
-    ///
-    /// Nothing called `zeroize` outside `Drop`, so a no-op wipe was
-    /// invisible. Asserting it clears the store makes the wipe observable
-    /// without depending on `Drop`.
-    #[test]
-    fn skipped_keys_zeroize_clears_the_store() {
-        let mut store = SkippedKeys::default();
-        store.insert_unique(([1u8; 32], 0), [0xAA; 32]).unwrap();
-        store.insert_unique(([1u8; 32], 1), [0xBB; 32]).unwrap();
-        assert_eq!(store.len(), 2);
-
-        store.zeroize();
-
-        assert_eq!(store.len(), 0, "zeroize must empty the store");
-        assert!(store.iter().next().is_none());
-        assert!(store.remove(&([1u8; 32], 0)).is_none());
-    }
 
     /// Kills five at once: the outer skip bound `limit < until` mutated to
     /// `==` or `<=`, plus `SkippedKeys::len -> 0/1` and
@@ -781,56 +664,76 @@ mod tests {
         assert_eq!(restored.skipped_count(), MAX_SKIP as usize);
     }
 
-    /// The other side of the ceiling: a declared count above `max_skip` must
-    /// be refused.
-    ///
-    /// Note the check ordering, which is why this needs a crafted blob rather
-    /// than a round trip. `deserialize` validates `stored_max != max_skip`
-    /// *before* it reads the count, so loading an honest blob under a smaller
-    /// ceiling fails as `InvalidLength` at the max_skip field and never
-    /// reaches the count check at all. The `count > max_skip` bound therefore
-    /// only ever guards a **tampered state file** — which is exactly why it had
-    /// no coverage, and exactly why it matters.
+    /// The other side of the ceiling. An honest state never holds more keys
+    /// than the store allows, so this bound only guards a tampered state file.
     #[test]
-    fn deserialize_rejects_declared_count_above_max_skip() {
-        const MAX_SKIP: u32 = 4;
-        let (mut alice, mut bob) = pair(MAX_SKIP);
-        let mut sent = Vec::new();
-        for i in 0..=MAX_SKIP {
-            sent.push(alice.encrypt(&[i as u8], b"ad").unwrap());
+    fn deserialize_rejects_declared_count_above_the_store_size() {
+        let (mut alice, mut bob) = pair(DEFAULT_MAX_SKIP);
+        alice.encrypt(b"lost", b"ad").unwrap();
+        let (h, c) = alice.encrypt(b"arrives", b"ad").unwrap();
+        bob.decrypt(&h, &c, b"ad").unwrap();
+        assert_eq!(bob.skipped_count(), 1);
+
+        // One entry is chain (32), number (4), age (8) and key (32).
+        let mut blob = bob.serialize();
+        let at = blob.len() - 76 - 4;
+        assert_eq!(blob[at..at + 4], 1u32.to_le_bytes());
+        for count in [MAX_STORED_SKIPPED_KEYS as u32 + 1, u32::MAX] {
+            blob[at..at + 4].copy_from_slice(&count.to_le_bytes());
+            assert!(matches!(
+                DoubleRatchetState::deserialize(&blob, DEFAULT_MAX_SKIP),
+                Err(PrimitiveError::LimitExceeded)
+            ));
         }
-        let (h, c) = &sent[MAX_SKIP as usize];
-        bob.decrypt(h, c, b"ad").unwrap();
-        assert_eq!(bob.skipped_count(), MAX_SKIP as usize);
+    }
 
-        let blob = bob.serialize();
-        // Each skipped entry is 32 (pk) + 4 (n) + 32 (mk) = 68 bytes, and the
-        // count u32 sits immediately before them.
-        let count = MAX_SKIP as usize;
-        let count_off = blob.len() - 4 - count * 68;
-        assert_eq!(
-            u32::from_le_bytes(blob[count_off..count_off + 4].try_into().unwrap()),
-            MAX_SKIP,
-            "located the count field"
-        );
-
-        // Keep stored_max == max_skip so the earlier check passes, and inflate
-        // only the declared count.
-        let mut tampered = blob.clone();
-        tampered[count_off..count_off + 4].copy_from_slice(&(MAX_SKIP + 1).to_le_bytes());
+    /// A gap may be longer than the store. The newest keys are kept.
+    #[test]
+    fn a_long_gap_keeps_the_newest_keys() {
+        let (mut alice, mut bob) = pair(DEFAULT_MAX_SKIP);
+        let sent: Vec<_> = (0..3_000u32)
+            .map(|i| alice.encrypt(&i.to_le_bytes(), b"ad").unwrap())
+            .collect();
+        let open =
+            |bob: &mut DoubleRatchetState, i: usize| bob.decrypt(&sent[i].0, &sent[i].1, b"ad");
+        open(&mut bob, 2_999).unwrap();
+        assert_eq!(bob.skipped_count(), MAX_STORED_SKIPPED_KEYS);
+        assert_eq!(open(&mut bob, 1_999).unwrap(), 1_999u32.to_le_bytes());
         assert!(matches!(
-            DoubleRatchetState::deserialize(&tampered, MAX_SKIP),
-            Err(PrimitiveError::LimitExceeded)
+            open(&mut bob, 1_998),
+            Err(PrimitiveError::KeyUsed)
         ));
+    }
 
-        // And a wildly inflated count must be refused at the ceiling, not by
-        // arithmetic overflow in the `count * 68` size computation.
-        let mut huge = blob.clone();
-        huge[count_off..count_off + 4].copy_from_slice(&u32::MAX.to_le_bytes());
-        assert!(matches!(
-            DoubleRatchetState::deserialize(&huge, MAX_SKIP),
-            Err(PrimitiveError::LimitExceeded)
-        ));
+    /// Forged messages may claim any numbers. Not one stored key may go.
+    #[test]
+    fn a_forged_gap_cannot_push_out_real_keys() {
+        let (mut alice, mut bob) = pair(DEFAULT_MAX_SKIP);
+        let late = alice.encrypt(b"late", b"ad").unwrap();
+        let next = alice.encrypt(b"next", b"ad").unwrap();
+        bob.decrypt(&next.0, &next.1, b"ad").unwrap();
+        let before = bob.serialize();
+        let other = X25519Secret::generate().unwrap().public_key();
+        for dh in [next.0.dh, other] {
+            let header = Header {
+                dh,
+                pn: 9_000,
+                n: 9_000,
+            };
+            assert!(bob.decrypt(&header, &next.1, b"ad").is_err());
+            assert_eq!(bob.serialize(), before);
+        }
+        assert_eq!(bob.decrypt(&late.0, &late.1, b"ad").unwrap(), b"late");
+    }
+
+    #[test]
+    fn a_repeated_message_is_named_as_such() {
+        let (mut alice, mut bob) = pair(DEFAULT_MAX_SKIP);
+        let (h, c) = alice.encrypt(b"once", b"ad").unwrap();
+        bob.decrypt(&h, &c, b"ad").unwrap();
+        let before = bob.serialize();
+        assert_eq!(bob.decrypt(&h, &c, b"ad"), Err(PrimitiveError::KeyUsed));
+        assert_eq!(bob.serialize(), before);
     }
 
     /// Kills: `receive_message_key -> Ok([0; 32])` and `-> Ok([1; 32])`.

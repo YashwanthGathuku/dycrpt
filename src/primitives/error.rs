@@ -25,6 +25,10 @@ pub enum PrimitiveError {
     #[error("AEAD authentication failed")]
     AeadAuthFailed,
 
+    /// The message was opened before, or it is so late that its key expired.
+    #[error("message key already used or expired")]
+    KeyUsed,
+
     /// Nonce misuse or invalid nonce length.
     #[error("invalid or reused nonce")]
     InvalidNonce,

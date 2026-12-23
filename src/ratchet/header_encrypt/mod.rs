@@ -9,67 +9,20 @@
 //! This is an **optional** profile. See docs/HEADER_ENCRYPTION.md for the
 //! full tradeoff analysis.
 
-use std::collections::{HashMap, HashSet};
-
 use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
 
 use crate::primitives::aead::{self, AeadKey, TAG_LEN};
 use crate::primitives::error::PrimitiveError;
 use crate::primitives::kdf::{hkdf_extract_expand, LABELS};
 use crate::primitives::x25519::{X25519Public, X25519Secret};
-use crate::ratchet::Header;
+use crate::ratchet::skipped::{Pending, SkippedKeys};
 #[cfg(test)]
 use crate::ratchet::DEFAULT_MAX_SKIP;
+use crate::ratchet::{read_u32, take, Header};
 
-type HeSkipKey = ([u8; 32], u32);
 const HEADER_LEN: usize = 40;
 const HEADER_NONCE_LEN: usize = 12;
 const ENCRYPTED_HEADER_LEN: usize = HEADER_NONCE_LEN + HEADER_LEN + TAG_LEN;
-
-#[derive(Clone, Default)]
-struct HeSkippedKeys(HashMap<HeSkipKey, [u8; 32]>);
-
-impl Zeroize for HeSkippedKeys {
-    fn zeroize(&mut self) {
-        for mk in self.0.values_mut() {
-            mk.zeroize();
-        }
-        self.0.clear();
-    }
-}
-
-impl Drop for HeSkippedKeys {
-    fn drop(&mut self) {
-        self.zeroize();
-    }
-}
-
-impl HeSkippedKeys {
-    fn len(&self) -> usize {
-        self.0.len()
-    }
-
-    fn remove(&mut self, key: &HeSkipKey) -> Option<[u8; 32]> {
-        self.0.remove(key)
-    }
-
-    fn insert_unique(&mut self, key: HeSkipKey, mut mk: [u8; 32]) -> Result<(), PrimitiveError> {
-        if self.0.contains_key(&key) {
-            mk.zeroize();
-            return Err(PrimitiveError::Internal);
-        }
-        self.0.insert(key, mk);
-        Ok(())
-    }
-
-    fn header_keys(&self) -> HashSet<[u8; 32]> {
-        self.0.keys().map(|(hk, _)| *hk).collect()
-    }
-
-    fn iter(&self) -> impl Iterator<Item = (&HeSkipKey, &[u8; 32])> {
-        self.0.iter()
-    }
-}
 
 #[derive(Zeroize, ZeroizeOnDrop)]
 pub struct HeaderEncryptState {
@@ -86,7 +39,8 @@ pub struct HeaderEncryptState {
     ns: u32,
     nr: u32,
     pn: u32,
-    mkskipped: HeSkippedKeys,
+    /// Keyed by the header key of the chain.
+    mkskipped: SkippedKeys<[u8; 32]>,
     max_skip: u32,
 }
 
@@ -129,20 +83,6 @@ impl HeScalarSnapshot {
     }
 }
 
-#[derive(Default)]
-struct HeSkippedMutationJournal {
-    inserted: Vec<HeSkipKey>,
-    removed: Option<(HeSkipKey, [u8; 32])>,
-}
-
-impl Drop for HeSkippedMutationJournal {
-    fn drop(&mut self) {
-        if let Some((_, mut mk)) = self.removed.take() {
-            mk.zeroize();
-        }
-    }
-}
-
 impl HeaderEncryptState {
     pub fn init_alice(
         sk: &[u8; 32],
@@ -167,7 +107,7 @@ impl HeaderEncryptState {
             ns: 0,
             nr: 0,
             pn: 0,
-            mkskipped: HeSkippedKeys::default(),
+            mkskipped: SkippedKeys::default(),
             max_skip,
         })
     }
@@ -192,7 +132,7 @@ impl HeaderEncryptState {
             ns: 0,
             nr: 0,
             pn: 0,
-            mkskipped: HeSkippedKeys::default(),
+            mkskipped: SkippedKeys::default(),
             max_skip,
         }
     }
@@ -234,10 +174,9 @@ impl HeaderEncryptState {
         result
     }
 
-    /// Authenticate and advance receive state without cloning the skipped-key
-    /// map. Only scalar ratchet fields are snapshotted; skipped-key insertions
-    /// and removals are recorded in a bounded mutation journal and reversed on
-    /// any header/KDF/AEAD failure.
+    /// Authenticate and advance receive state. Any header, KDF or AEAD failure
+    /// restores the scalar fields, and the skipped keys only change after
+    /// success.
     pub fn decrypt(
         &mut self,
         enc_header: &[u8],
@@ -245,91 +184,60 @@ impl HeaderEncryptState {
         ad: &[u8],
     ) -> Result<Vec<u8>, PrimitiveError> {
         let snapshot = HeScalarSnapshot::capture(self);
-        let mut journal = HeSkippedMutationJournal::default();
-        let mut mk = match self.receive_key_journaled(enc_header, &mut journal) {
-            Ok(mk) => mk,
-            Err(error) => {
-                self.rollback_receive(&snapshot, &mut journal)?;
-                return Err(error);
-            }
-        };
-        let associated = concat_ad(ad, enc_header);
-        let key = AeadKey::from_bytes(mk);
-        let nonce = derive_nonce(&mk);
-        let plaintext = aead::open(&key, &nonce, ciphertext, &associated);
-        mk.zeroize();
-        match plaintext {
-            Ok(plaintext) => Ok(plaintext),
-            Err(error) => {
-                self.rollback_receive(&snapshot, &mut journal)?;
-                Err(error)
-            }
+        let result = self.receive_key(enc_header).and_then(|(mk, pending)| {
+            let mk = Zeroizing::new(mk);
+            let key = AeadKey::from_bytes(*mk);
+            let nonce = derive_nonce(&mk);
+            let plaintext = aead::open(&key, &nonce, ciphertext, &concat_ad(ad, enc_header))?;
+            self.mkskipped.commit(pending)?;
+            Ok(plaintext)
+        });
+        if result.is_err() {
+            self.restore_scalars(&snapshot);
         }
+        result
     }
 
-    fn receive_key_journaled(
+    fn receive_key(
         &mut self,
         enc_header: &[u8],
-        journal: &mut HeSkippedMutationJournal,
-    ) -> Result<[u8; 32], PrimitiveError> {
-        if let Some(mk) = self.try_skipped_journaled(enc_header, journal)? {
-            return Ok(mk);
-        }
-
-        if let Some(hkr) = self.hkr {
-            if let Ok(header) = hdecrypt(&hkr, enc_header) {
-                self.skip_message_keys_journaled(header.n, journal)?;
-                let ckr = self.ckr.ok_or(PrimitiveError::Internal)?;
-                let next_nr = crate::ratchet::checked_inc(self.nr)?;
-                let (new_ckr, mk) = kdf_ck(&ckr)?;
-                self.ckr = Some(new_ckr);
-                self.nr = next_nr;
-                return Ok(mk);
-            }
-        }
-
-        if let Some(nhkr) = self.nhkr {
-            if let Ok(header) = hdecrypt(&nhkr, enc_header) {
-                self.skip_message_keys_journaled(header.pn, journal)?;
-                self.dh_ratchet(&header)?;
-                self.skip_message_keys_journaled(header.n, journal)?;
-                let ckr = self.ckr.ok_or(PrimitiveError::Internal)?;
-                let next_nr = crate::ratchet::checked_inc(self.nr)?;
-                let (new_ckr, mk) = kdf_ck(&ckr)?;
-                self.ckr = Some(new_ckr);
-                self.nr = next_nr;
-                return Ok(mk);
-            }
-        }
-
-        Err(PrimitiveError::AeadAuthFailed)
-    }
-
-    fn try_skipped_journaled(
-        &mut self,
-        enc_header: &[u8],
-        journal: &mut HeSkippedMutationJournal,
-    ) -> Result<Option<[u8; 32]>, PrimitiveError> {
-        for hk in self.mkskipped.header_keys() {
+    ) -> Result<([u8; 32], Pending<[u8; 32]>), PrimitiveError> {
+        let mut pending = Pending::new();
+        for hk in self.mkskipped.chains() {
             if let Ok(header) = hdecrypt(&hk, enc_header) {
-                let key = (hk, header.n);
-                if let Some(mk) = self.mkskipped.remove(&key) {
-                    if journal.removed.is_some() {
-                        self.mkskipped.insert_unique(key, mk)?;
-                        return Err(PrimitiveError::Internal);
-                    }
-                    journal.removed = Some((key, mk));
-                    return Ok(journal.removed.as_ref().map(|(_, value)| *value));
+                if let Some(mk) = self.mkskipped.find(hk, header.n, &mut pending) {
+                    return Ok((mk, pending));
                 }
             }
         }
-        Ok(None)
+
+        let same_chain = self.hkr.and_then(|hk| hdecrypt(&hk, enc_header).ok());
+        let next_chain = self.nhkr.and_then(|hk| hdecrypt(&hk, enc_header).ok());
+        let n = if let Some(header) = same_chain {
+            if self.ckr.is_some() && header.n < self.nr {
+                return Err(PrimitiveError::KeyUsed);
+            }
+            header.n
+        } else if let Some(header) = next_chain {
+            self.skip_message_keys(header.pn, &mut pending)?;
+            self.dh_ratchet(&header)?;
+            header.n
+        } else {
+            return Err(PrimitiveError::AeadAuthFailed);
+        };
+        self.skip_message_keys(n, &mut pending)?;
+        let ckr = self.ckr.ok_or(PrimitiveError::Internal)?;
+        let next_nr = crate::ratchet::checked_inc(self.nr)?;
+        let (new_ckr, mk) = kdf_ck(&ckr)?;
+        self.ckr = Some(new_ckr);
+        self.nr = next_nr;
+        Ok((mk, pending))
     }
 
-    fn skip_message_keys_journaled(
+    fn skip_message_keys(
         &mut self,
         until: u32,
-        journal: &mut HeSkippedMutationJournal,
+        pending: &mut Pending<[u8; 32]>,
     ) -> Result<(), PrimitiveError> {
         let limit = self
             .nr
@@ -340,14 +248,9 @@ impl HeaderEncryptState {
         }
         if let (Some(mut ckr), Some(hkr)) = (self.ckr, self.hkr) {
             while self.nr < until {
-                if self.mkskipped.len() as u32 >= self.max_skip {
-                    return Err(PrimitiveError::LimitExceeded);
-                }
                 let next_nr = crate::ratchet::checked_inc(self.nr)?;
                 let (new_ckr, mk) = kdf_ck(&ckr)?;
-                let key = (hkr, self.nr);
-                self.mkskipped.insert_unique(key, mk)?;
-                journal.inserted.push(key);
+                pending.push(hkr, self.nr, mk);
                 ckr = new_ckr;
                 self.nr = next_nr;
             }
@@ -383,21 +286,7 @@ impl HeaderEncryptState {
         Ok(())
     }
 
-    fn rollback_receive(
-        &mut self,
-        snapshot: &HeScalarSnapshot,
-        journal: &mut HeSkippedMutationJournal,
-    ) -> Result<(), PrimitiveError> {
-        for key in journal.inserted.drain(..).rev() {
-            let mut mk = self
-                .mkskipped
-                .remove(&key)
-                .ok_or(PrimitiveError::Internal)?;
-            mk.zeroize();
-        }
-        if let Some((key, mk)) = journal.removed.take() {
-            self.mkskipped.insert_unique(key, mk)?;
-        }
+    fn restore_scalars(&mut self, snapshot: &HeScalarSnapshot) {
         self.dhs = snapshot
             .dhs
             .as_ref()
@@ -413,7 +302,6 @@ impl HeaderEncryptState {
         self.ns = snapshot.ns;
         self.nr = snapshot.nr;
         self.pn = snapshot.pn;
-        Ok(())
     }
 
     fn write_opt32(out: &mut Vec<u8>, v: Option<&[u8; 32]>) {
@@ -470,17 +358,7 @@ impl HeaderEncryptState {
         out.extend_from_slice(&self.nr.to_le_bytes());
         out.extend_from_slice(&self.pn.to_le_bytes());
         out.extend_from_slice(&self.max_skip.to_le_bytes());
-
-        let mut skipped: Vec<(HeSkipKey, [u8; 32])> =
-            self.mkskipped.iter().map(|(key, mk)| (*key, *mk)).collect();
-        skipped.sort_unstable_by(|a, b| a.0.cmp(&b.0));
-        out.extend_from_slice(&(skipped.len() as u32).to_le_bytes());
-        for ((hk, n), mut mk) in skipped {
-            out.extend_from_slice(&hk);
-            out.extend_from_slice(&n.to_le_bytes());
-            out.extend_from_slice(&mk);
-            mk.zeroize();
-        }
+        self.mkskipped.write(&mut out);
         out
     }
 
@@ -506,26 +384,7 @@ impl HeaderEncryptState {
         if stored_max != max_skip {
             return Err(PrimitiveError::InvalidLength);
         }
-        let count = read_u32(data, &mut i)? as usize;
-        if count > max_skip as usize {
-            return Err(PrimitiveError::LimitExceeded);
-        }
-        let needed = count.checked_mul(68).ok_or(PrimitiveError::LimitExceeded)?;
-        if data.len().saturating_sub(i) != needed {
-            return Err(PrimitiveError::InvalidLength);
-        }
-
-        let mut mkskipped = HeSkippedKeys::default();
-        for _ in 0..count {
-            let mut hk = [0u8; 32];
-            hk.copy_from_slice(take(data, &mut i, 32)?);
-            let n = read_u32(data, &mut i)?;
-            let mut mk = [0u8; 32];
-            mk.copy_from_slice(take(data, &mut i, 32)?);
-            if mkskipped.insert_unique((hk, n), mk).is_err() {
-                return Err(PrimitiveError::InvalidLength);
-            }
-        }
+        let mkskipped = SkippedKeys::read(data, &mut i)?;
         if i != data.len() {
             return Err(PrimitiveError::InvalidLength);
         }
@@ -633,24 +492,6 @@ fn derive_nonce(mk: &[u8; 32]) -> [u8; 12] {
     let mut n = [0u8; 12];
     n.copy_from_slice(&mk[0..12]);
     n
-}
-
-fn take<'a>(data: &'a [u8], i: &mut usize, n: usize) -> Result<&'a [u8], PrimitiveError> {
-    let end = i.checked_add(n).ok_or(PrimitiveError::LimitExceeded)?;
-    if end > data.len() {
-        return Err(PrimitiveError::InvalidLength);
-    }
-    let value = &data[*i..end];
-    *i = end;
-    Ok(value)
-}
-
-fn read_u32(data: &[u8], i: &mut usize) -> Result<u32, PrimitiveError> {
-    Ok(u32::from_le_bytes(
-        take(data, i, 4)?
-            .try_into()
-            .map_err(|_| PrimitiveError::InvalidLength)?,
-    ))
 }
 
 #[cfg(test)]

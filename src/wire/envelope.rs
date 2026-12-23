@@ -32,7 +32,7 @@ impl ProtocolVersion {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(u16)]
 pub enum CryptoSuite {
-    /// X25519 + ML-KEM-768 + HKDF-SHA256 + AES-256-GCM (Triple Ratchet path)
+    /// X25519 + ML-KEM-1024 + HKDF-SHA256 + AES-256-GCM (Triple Ratchet path)
     PqxdhTripleAes256Gcm = 1,
 }
 

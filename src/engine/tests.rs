@@ -194,6 +194,65 @@ fn initiation_replay_without_one_time_prekeys_is_rejected() {
     );
 }
 
+/// The list of first messages must refuse when full, never forget. Only new
+/// prekeys make room, and that must survive a restart.
+#[test]
+fn a_full_first_message_list_waits_for_new_prekeys() {
+    use crate::replay::MAX_OPEN;
+    for ec in [true, false] {
+        let bob = VoiceChatCryptoEngine::initialize_device(cfg()).unwrap();
+        let first = |one_time_keys| {
+            let alice = VoiceChatCryptoEngine::initialize_device(cfg()).unwrap();
+            let bundle = bob.generate_public_prekey_bundle(one_time_keys).unwrap();
+            alice
+                .establish_outbound_session(&bundle, b"conv", b"hello", b"ad")
+                .unwrap()
+                .1
+        };
+        let receive = |message| bob.process_inbound_session(message, b"conv", b"ad");
+        let used = |i: u32| {
+            let prekeys = bob.prekeys.lock().unwrap();
+            let mut whole = [0xee; 32];
+            whole[..4].copy_from_slice(&i.to_le_bytes());
+            Record {
+                whole,
+                kem: whole,
+                signed_prekey: prekeys.signed.id,
+                pq_prekey: prekeys.last_resort_pq.id,
+                open: true,
+            }
+        };
+        for i in 0..MAX_OPEN as u32 {
+            bob.initiations.lock().unwrap().insert(used(i)).unwrap();
+        }
+        let refused = first(0);
+        for _ in 0..2 {
+            assert_eq!(receive(&refused).unwrap_err(), CryptoError::LimitExceeded);
+        }
+        assert!(bob.sessions.read().unwrap().is_empty());
+        let unlisted = first(1);
+        receive(&unlisted).unwrap();
+
+        // The old prekeys are kept for late messages, so their list is too.
+        let rotate = |retain| {
+            if ec {
+                bob.rotate_signed_prekey(retain).unwrap();
+            } else {
+                bob.rotate_last_resort_pq(retain).unwrap();
+            }
+            bob.simulate_crash_reload().unwrap();
+        };
+        rotate(1);
+        assert_eq!(receive(&refused).unwrap_err(), CryptoError::LimitExceeded);
+        rotate(0);
+        assert!(receive(&refused).is_err());
+        let fresh = first(0);
+        receive(&fresh).unwrap();
+        bob.simulate_crash_reload().unwrap();
+        assert_eq!(receive(&fresh).unwrap_err(), CryptoError::Replay);
+    }
+}
+
 #[test]
 fn modified_initiation_reusing_live_session_tag_is_not_replay() {
     let alice = VoiceChatCryptoEngine::initialize_device(cfg()).unwrap();

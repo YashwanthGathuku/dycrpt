@@ -1,393 +1,220 @@
-//! Bounded replay cache.
+//! First messages that this device has accepted.
 //!
-//! Prevents acceptance of previously processed protocol messages while
-//! keeping memory usage strictly bounded. Persisted state is treated as
-//! untrusted input: counts, capacities, field lengths, duplicate keys, and
-//! trailing bytes are all validated before state is restored.
+//! Later messages need no list. The ratchet deletes each message key when it
+//! is used, so a repeated message finds none.
+//!
+//! A first message is different. PQXDH Rev 3 §4.2 warns that one sent without
+//! a one-time prekey can be repeated, because the keys that open it stay in
+//! use. It is therefore remembered for as long as those keys exist. Forgetting
+//! it earlier, for example because the list is full, would let it in again.
 
+use crate::prekeys::{EcPrekeyId, PqPrekeyId, PrekeyStore};
 use crate::primitives::error::PrimitiveError;
-use std::collections::{HashMap, VecDeque};
+use crate::ratchet::{read_u32, take};
 
-/// Maximum number of message identifiers retained per conversation.
-pub const DEFAULT_REPLAY_CACHE_SIZE: usize = 4096;
-/// Hard upper bound accepted from persisted state.
-pub const MAX_REPLAY_CACHE_SIZE: usize = 65_536;
-/// Persisted replay-key component bounds. These are deliberately much larger
-/// than normal protocol values while preventing attacker-controlled allocation.
-const MAX_CONVERSATION_ID_LEN: usize = 64 * 1024;
-const MAX_SENDER_DEVICE_ID_LEN: usize = 4 * 1024;
-const MAX_MESSAGE_ID_LEN: usize = 16 * 1024;
+/// First messages without a one-time prekey, per set of reusable prekeys. The
+/// next one is refused until the device rotates them.
+pub const MAX_OPEN: usize = 4_096;
+/// First messages that no key can open any more. They are only kept to call a
+/// repeated one by its name.
+const MAX_CLOSED: usize = 256;
+const MAGIC: &[u8; 8] = b"VCFIRST1";
+const RECORD_LEN: usize = 73;
 
-/// Key that uniquely identifies a message for replay detection.
-#[derive(Clone, PartialEq, Eq, Hash, Debug)]
-pub struct ReplayKey {
-    pub conversation_id: Vec<u8>,
-    pub sender_device_id: Vec<u8>,
-    pub message_id: Vec<u8>,
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Record {
+    /// Hash of the whole message.
+    pub whole: [u8; 32],
+    /// Hash of the prekeys it used and its KEM ciphertext. Anything else in it
+    /// that is not authenticated could be changed to get past `whole`.
+    pub kem: [u8; 32],
+    pub signed_prekey: EcPrekeyId,
+    pub pq_prekey: PqPrekeyId,
+    /// The keys that open it still exist.
+    pub open: bool,
 }
 
-impl ReplayKey {
-    fn validate(&self) -> Result<(), PrimitiveError> {
-        if self.conversation_id.len() > MAX_CONVERSATION_ID_LEN
-            || self.sender_device_id.len() > MAX_SENDER_DEVICE_ID_LEN
-            || self.message_id.is_empty()
-            || self.message_id.len() > MAX_MESSAGE_ID_LEN
-        {
+/// Oldest first.
+#[derive(Clone, Default)]
+pub struct InitiationLog {
+    records: Vec<Record>,
+}
+
+impl InitiationLog {
+    pub fn contains(&self, whole: &[u8; 32]) -> bool {
+        self.records.iter().any(|r| r.whole == *whole)
+    }
+
+    pub fn contains_kem(&self, kem: &[u8; 32]) -> bool {
+        self.records.iter().any(|r| r.kem == *kem)
+    }
+
+    pub fn has_room(&self) -> bool {
+        self.records.iter().filter(|r| r.open).count() < MAX_OPEN
+    }
+
+    pub fn insert(&mut self, record: Record) -> Result<(), PrimitiveError> {
+        if record.open && !self.has_room() {
             return Err(PrimitiveError::LimitExceeded);
         }
+        self.records.push(record);
+        self.trim();
         Ok(())
     }
-}
 
-/// Bounded, FIFO-evicting replay cache.
-pub struct ReplayCache {
-    capacity: usize,
-    order: VecDeque<ReplayKey>,
-    present: HashMap<ReplayKey, ()>,
-}
-
-impl ReplayCache {
-    pub fn new(capacity: usize) -> Self {
-        assert!(capacity > 0 && capacity <= MAX_REPLAY_CACHE_SIZE);
-        Self {
-            capacity,
-            order: VecDeque::with_capacity(capacity),
-            present: HashMap::with_capacity(capacity),
+    /// Call after prekeys were deleted.
+    pub fn close_unusable(&mut self, prekeys: &PrekeyStore) {
+        for record in &mut self.records {
+            record.open &= prekeys.signed_prekey(record.signed_prekey).is_ok()
+                && prekeys.is_last_resort_pq(record.pq_prekey);
         }
+        self.trim();
     }
 
-    /// True if this key is already recorded.
-    pub fn contains(&self, key: &ReplayKey) -> bool {
-        self.present.contains_key(key)
-    }
-
-    /// Returns true if the key was already seen (replay).
-    /// Otherwise inserts it and returns false.
-    pub fn check_and_insert(&mut self, key: ReplayKey) -> Result<bool, PrimitiveError> {
-        key.validate()?;
-        if self.present.contains_key(&key) {
-            return Ok(true);
-        }
-        if self.order.len() >= self.capacity {
-            if let Some(old) = self.order.pop_front() {
-                self.present.remove(&old);
-            }
-        }
-        self.present.insert(key.clone(), ());
-        self.order.push_back(key);
-        Ok(false)
+    fn trim(&mut self) {
+        let closed = self.records.iter().filter(|r| !r.open).count();
+        let mut excess = closed.saturating_sub(MAX_CLOSED);
+        self.records.retain(|r| {
+            let drop = !r.open && excess > 0;
+            excess -= usize::from(drop);
+            !drop
+        });
     }
 
     pub fn len(&self) -> usize {
-        self.present.len()
+        self.records.len()
     }
 
     pub fn is_empty(&self) -> bool {
-        self.present.is_empty()
-    }
-
-    pub fn capacity(&self) -> usize {
-        self.capacity
+        self.records.is_empty()
     }
 
     pub fn serialize(&self) -> Vec<u8> {
-        let mut o = b"VCREPL01".to_vec();
-        o.extend_from_slice(&(self.capacity as u32).to_le_bytes());
-        o.extend_from_slice(&(self.order.len() as u32).to_le_bytes());
-        for k in &self.order {
-            put_vec(&mut o, &k.conversation_id);
-            put_vec(&mut o, &k.sender_device_id);
-            put_vec(&mut o, &k.message_id);
+        let mut out = MAGIC.to_vec();
+        out.extend_from_slice(&(self.records.len() as u32).to_le_bytes());
+        for r in &self.records {
+            out.extend_from_slice(&r.whole);
+            out.extend_from_slice(&r.kem);
+            out.extend_from_slice(&r.signed_prekey.to_le_bytes());
+            out.extend_from_slice(&r.pq_prekey.to_le_bytes());
+            out.push(u8::from(r.open));
         }
-        o
+        out
     }
 
     pub fn deserialize(data: &[u8]) -> Result<Self, PrimitiveError> {
-        if data.len() < 16 || &data[..8] != b"VCREPL01" {
+        let mut i = 0usize;
+        if take(data, &mut i, 8)? != MAGIC {
             return Err(PrimitiveError::InvalidLength);
         }
-        let capacity = u32::from_le_bytes(data[8..12].try_into().unwrap()) as usize;
-        let n = u32::from_le_bytes(data[12..16].try_into().unwrap()) as usize;
-        if capacity == 0 || capacity > MAX_REPLAY_CACHE_SIZE || n > capacity {
+        let count = read_u32(data, &mut i)? as usize;
+        if count > MAX_OPEN + MAX_CLOSED {
             return Err(PrimitiveError::LimitExceeded);
         }
-
-        let mut i = 16;
-        let mut cache = Self::new(capacity);
-        for _ in 0..n {
-            let conversation_id = take_vec(data, &mut i, MAX_CONVERSATION_ID_LEN)?;
-            let sender_device_id = take_vec(data, &mut i, MAX_SENDER_DEVICE_ID_LEN)?;
-            let message_id = take_vec(data, &mut i, MAX_MESSAGE_ID_LEN)?;
-            let key = ReplayKey {
-                conversation_id,
-                sender_device_id,
-                message_id,
-            };
-            key.validate()?;
-            // Duplicate serialized keys are non-canonical and would make the
-            // FIFO order disagree with the set representation.
-            if cache.present.contains_key(&key) {
-                return Err(PrimitiveError::InvalidLength);
-            }
-            cache.present.insert(key.clone(), ());
-            cache.order.push_back(key);
-        }
-        if i != data.len() || cache.order.len() != cache.present.len() {
+        if data.len() - i != count * RECORD_LEN {
             return Err(PrimitiveError::InvalidLength);
         }
-        Ok(cache)
+        let mut log = Self::default();
+        for _ in 0..count {
+            let record = Record {
+                whole: take(data, &mut i, 32)?.try_into().unwrap(),
+                kem: take(data, &mut i, 32)?.try_into().unwrap(),
+                signed_prekey: read_u32(data, &mut i)?,
+                pq_prekey: read_u32(data, &mut i)?,
+                open: match take(data, &mut i, 1)?[0] {
+                    0 => false,
+                    1 => true,
+                    _ => return Err(PrimitiveError::InvalidLength),
+                },
+            };
+            log.insert(record)?;
+        }
+        if log.len() != count {
+            return Err(PrimitiveError::LimitExceeded);
+        }
+        Ok(log)
     }
-}
-
-fn put_vec(o: &mut Vec<u8>, b: &[u8]) {
-    o.extend_from_slice(&(b.len() as u32).to_le_bytes());
-    o.extend_from_slice(b);
-}
-
-fn take_vec(data: &[u8], i: &mut usize, max: usize) -> Result<Vec<u8>, PrimitiveError> {
-    if *i + 4 > data.len() {
-        return Err(PrimitiveError::InvalidLength);
-    }
-    let n = u32::from_le_bytes(data[*i..*i + 4].try_into().unwrap()) as usize;
-    *i += 4;
-    if n > max {
-        return Err(PrimitiveError::LimitExceeded);
-    }
-    if *i + n > data.len() {
-        return Err(PrimitiveError::InvalidLength);
-    }
-    let v = data[*i..*i + n].to_vec();
-    *i += n;
-    Ok(v)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::prekeys::IdentityKeyPair;
 
-    fn key(id: u8) -> ReplayKey {
-        ReplayKey {
-            conversation_id: b"c".to_vec(),
-            sender_device_id: b"d".to_vec(),
-            message_id: vec![id],
+    fn record(i: u32, open: bool) -> Record {
+        let mut whole = [0; 32];
+        whole[..4].copy_from_slice(&i.to_le_bytes());
+        let mut kem = whole;
+        kem[31] = 1;
+        Record {
+            whole,
+            kem,
+            signed_prekey: 1,
+            pq_prekey: 1,
+            open,
         }
     }
 
     #[test]
-    fn detects_replay() {
-        let mut cache = ReplayCache::new(4);
-        assert!(!cache.check_and_insert(key(1)).unwrap());
-        assert!(cache.check_and_insert(key(1)).unwrap());
-    }
-
-    #[test]
-    fn respects_capacity() {
-        let mut cache = ReplayCache::new(3);
-        for i in 0..5u8 {
-            let _ = cache.check_and_insert(key(i)).unwrap();
+    fn a_full_log_refuses_instead_of_forgetting() {
+        let mut log = InitiationLog::default();
+        for i in 0..MAX_OPEN as u32 {
+            log.insert(record(i, true)).unwrap();
         }
-        assert!(cache.len() <= 3);
-        assert!(!cache.check_and_insert(key(0)).unwrap());
-    }
-
-    #[test]
-    fn serialize_reload_preserves_entries() {
-        let mut cache = ReplayCache::new(8);
-        assert!(!cache.check_and_insert(key(3)).unwrap());
-        let mut cache2 = ReplayCache::deserialize(&cache.serialize()).unwrap();
-        assert!(cache2.contains(&key(3)));
-        assert!(cache2.check_and_insert(key(3)).unwrap());
-    }
-
-    #[test]
-    fn deserialize_rejects_count_greater_than_capacity() {
-        let mut blob = b"VCREPL01".to_vec();
-        blob.extend_from_slice(&1u32.to_le_bytes());
-        blob.extend_from_slice(&2u32.to_le_bytes());
-        assert!(ReplayCache::deserialize(&blob).is_err());
-    }
-
-    #[test]
-    fn deserialize_rejects_oversized_capacity_before_allocating() {
-        let mut blob = b"VCREPL01".to_vec();
-        blob.extend_from_slice(&((MAX_REPLAY_CACHE_SIZE as u32) + 1).to_le_bytes());
-        blob.extend_from_slice(&0u32.to_le_bytes());
-        assert!(ReplayCache::deserialize(&blob).is_err());
-    }
-
-    #[test]
-    fn deserialize_rejects_duplicate_keys() {
-        let mut cache = ReplayCache::new(4);
-        cache.check_and_insert(key(7)).unwrap();
-        let one = cache.serialize();
-
-        // Rebuild a valid header claiming two entries, then append the same
-        // serialized key payload twice.
-        let payload = &one[16..];
-        let mut blob = b"VCREPL01".to_vec();
-        blob.extend_from_slice(&4u32.to_le_bytes());
-        blob.extend_from_slice(&2u32.to_le_bytes());
-        blob.extend_from_slice(payload);
-        blob.extend_from_slice(payload);
-        assert!(ReplayCache::deserialize(&blob).is_err());
-    }
-
-    #[test]
-    fn check_and_insert_rejects_oversized_components() {
-        let mut cache = ReplayCache::new(4);
-        let oversized = ReplayKey {
-            conversation_id: vec![0; MAX_CONVERSATION_ID_LEN + 1],
-            sender_device_id: b"d".to_vec(),
-            message_id: vec![1],
-        };
-        assert!(cache.check_and_insert(oversized).is_err());
-    }
-
-    #[test]
-    fn component_max_lengths_are_the_documented_constants() {
-        // Literals so a `*` → `+` mutant on the const definitions cannot
-        // hide behind the same identifier in the test.
-        assert_eq!(MAX_CONVERSATION_ID_LEN, 65_536);
-        assert_eq!(MAX_SENDER_DEVICE_ID_LEN, 4_096);
-        assert_eq!(MAX_MESSAGE_ID_LEN, 16_384);
-        assert_eq!(MAX_REPLAY_CACHE_SIZE, 65_536);
-    }
-
-    #[test]
-    fn accessors_report_exact_cardinality_and_capacity() {
-        let mut cache = ReplayCache::new(4);
-        assert!(cache.is_empty());
-        assert_eq!(cache.len(), 0);
-        assert_eq!(cache.capacity(), 4);
-        assert!(!cache.check_and_insert(key(1)).unwrap());
-        assert!(!cache.is_empty());
-        assert_eq!(cache.len(), 1);
-        assert!(!cache.check_and_insert(key(2)).unwrap());
-        assert_eq!(cache.len(), 2);
-        assert_eq!(cache.capacity(), 4);
-    }
-
-    #[test]
-    fn each_oversized_component_is_rejected_independently() {
-        let mut cache = ReplayCache::new(4);
-        assert!(cache
-            .check_and_insert(ReplayKey {
-                conversation_id: vec![0; MAX_CONVERSATION_ID_LEN + 1],
-                sender_device_id: b"d".to_vec(),
-                message_id: vec![1],
-            })
-            .is_err());
-        assert!(cache
-            .check_and_insert(ReplayKey {
-                conversation_id: b"c".to_vec(),
-                sender_device_id: vec![0; MAX_SENDER_DEVICE_ID_LEN + 1],
-                message_id: vec![1],
-            })
-            .is_err());
-        assert!(cache
-            .check_and_insert(ReplayKey {
-                conversation_id: b"c".to_vec(),
-                sender_device_id: b"d".to_vec(),
-                message_id: vec![0; MAX_MESSAGE_ID_LEN + 1],
-            })
-            .is_err());
-        assert!(cache
-            .check_and_insert(ReplayKey {
-                conversation_id: b"c".to_vec(),
-                sender_device_id: b"d".to_vec(),
-                message_id: vec![],
-            })
-            .is_err());
-    }
-
-    #[test]
-    fn exact_max_component_lengths_are_accepted_and_roundtrip() {
-        let mut cache = ReplayCache::new(2);
-        let k = ReplayKey {
-            conversation_id: vec![1; MAX_CONVERSATION_ID_LEN],
-            sender_device_id: vec![2; MAX_SENDER_DEVICE_ID_LEN],
-            message_id: vec![3; MAX_MESSAGE_ID_LEN],
-        };
-        assert!(!cache.check_and_insert(k.clone()).unwrap());
-        assert_eq!(cache.len(), 1);
-        let restored = ReplayCache::deserialize(&cache.serialize()).unwrap();
-        assert!(restored.contains(&k));
-        assert_eq!(restored.len(), 1);
-    }
-
-    #[test]
-    fn deserialize_accepts_max_capacity_and_count_equal_to_capacity() {
-        let mut blob = b"VCREPL01".to_vec();
-        blob.extend_from_slice(&(MAX_REPLAY_CACHE_SIZE as u32).to_le_bytes());
-        blob.extend_from_slice(&0u32.to_le_bytes());
-        let empty = ReplayCache::deserialize(&blob).unwrap();
-        assert_eq!(empty.capacity(), MAX_REPLAY_CACHE_SIZE);
-        assert!(empty.is_empty());
-
-        let mut cache = ReplayCache::new(2);
-        assert!(!cache.check_and_insert(key(1)).unwrap());
-        assert!(!cache.check_and_insert(key(2)).unwrap());
-        assert_eq!(cache.len(), 2);
-        let restored = ReplayCache::deserialize(&cache.serialize()).unwrap();
-        assert_eq!(restored.len(), 2);
-        assert_eq!(restored.capacity(), 2);
-        assert!(restored.contains(&key(1)));
-        assert!(restored.contains(&key(2)));
-    }
-
-    #[test]
-    fn deserialize_rejects_wrong_magic_even_when_length_is_legal() {
-        let mut blob = b"XXXXXXXX".to_vec();
-        blob.extend_from_slice(&8u32.to_le_bytes());
-        blob.extend_from_slice(&0u32.to_le_bytes());
+        assert!(!log.has_room());
         assert!(matches!(
-            ReplayCache::deserialize(&blob),
-            Err(PrimitiveError::InvalidLength)
-        ));
-    }
-
-    #[test]
-    fn deserialize_rejects_short_header() {
-        assert!(matches!(
-            ReplayCache::deserialize(b"VCREPL01"),
-            Err(PrimitiveError::InvalidLength)
-        ));
-    }
-
-    #[test]
-    fn deserialize_rejects_trailing_bytes() {
-        let mut cache = ReplayCache::new(4);
-        cache.check_and_insert(key(3)).unwrap();
-        let mut blob = cache.serialize();
-        blob.push(0);
-        assert!(matches!(
-            ReplayCache::deserialize(&blob),
-            Err(PrimitiveError::InvalidLength)
-        ));
-    }
-
-    #[test]
-    fn deserialize_rejects_truncated_entry_payload() {
-        let mut blob = b"VCREPL01".to_vec();
-        blob.extend_from_slice(&1u32.to_le_bytes());
-        blob.extend_from_slice(&1u32.to_le_bytes());
-        assert!(matches!(
-            ReplayCache::deserialize(&blob),
-            Err(PrimitiveError::InvalidLength)
-        ));
-    }
-
-    #[test]
-    fn deserialize_empty_message_id_is_limit_exceeded_not_invalid_length() {
-        let mut blob = b"VCREPL01".to_vec();
-        blob.extend_from_slice(&1u32.to_le_bytes());
-        blob.extend_from_slice(&1u32.to_le_bytes());
-        put_vec(&mut blob, b"c");
-        put_vec(&mut blob, b"d");
-        put_vec(&mut blob, b"");
-        assert!(matches!(
-            ReplayCache::deserialize(&blob),
+            log.insert(record(9_999, true)),
             Err(PrimitiveError::LimitExceeded)
         ));
+        // Messages with a one-time key are not affected, and push out nothing.
+        for i in 10_000..10_300 {
+            log.insert(record(i, false)).unwrap();
+        }
+        assert_eq!(log.len(), MAX_OPEN + MAX_CLOSED);
+        assert!(log.contains(&record(0, true).whole) && log.contains_kem(&record(0, true).kem));
+        assert!(!log.contains(&record(10_000, false).whole));
+        assert!(log.contains(&record(10_299, false).whole));
+        let back = InitiationLog::deserialize(&log.serialize()).unwrap();
+        assert_eq!(back.records, log.records);
+    }
+
+    #[test]
+    fn a_record_stays_until_either_prekey_is_deleted() {
+        let identity = IdentityKeyPair::generate().unwrap();
+        for ec in [false, true] {
+            let mut prekeys = PrekeyStore::new(&identity).unwrap();
+            let mut log = InitiationLog::default();
+            for i in 0..MAX_OPEN as u32 {
+                log.insert(record(i, true)).unwrap();
+            }
+            let mut rotate = |retain| {
+                if ec {
+                    prekeys.rotate_signed_prekey(&identity, retain).unwrap();
+                } else {
+                    prekeys.rotate_last_resort_pq(&identity, retain).unwrap();
+                }
+                log.close_unusable(&prekeys);
+                (log.has_room(), log.len())
+            };
+            assert_eq!(rotate(1), (false, MAX_OPEN), "the old key is retained");
+            assert_eq!(rotate(0), (true, MAX_CLOSED));
+        }
+    }
+
+    #[test]
+    fn stored_form_is_strict() {
+        let mut log = InitiationLog::default();
+        log.insert(record(1, true)).unwrap();
+        log.insert(record(2, false)).unwrap();
+        let blob = log.serialize();
+        assert_eq!(blob.len(), 12 + 2 * RECORD_LEN);
+        assert!(InitiationLog::deserialize(&blob[..blob.len() - 1]).is_err());
+        assert!(InitiationLog::deserialize(&[&blob[..], &[0]].concat()).is_err());
+        for (at, value) in [(0, b'X'), (8, 1), (11, 1), (blob.len() - 1, 2)] {
+            let mut bad = blob.clone();
+            bad[at] = value;
+            assert!(InitiationLog::deserialize(&bad).is_err(), "{at}");
+        }
+        assert!(InitiationLog::deserialize(b"VCREPL01").is_err());
     }
 }

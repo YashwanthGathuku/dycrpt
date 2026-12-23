@@ -15,8 +15,8 @@
 //!   `seed % 256` on a power-of-two LCG, whose low bits are notoriously
 //!   non-random, and then advanced the same LCG a variable number of times per
 //!   iteration. The sequence collapsed to a 3-cycle (min 63, max 255).
-//! * Length was capped at 255, so `MlKemPublic` (1184 bytes) and
-//!   `MlKemCiphertext` (1088 bytes) could never receive a correctly sized input
+//! * Length was capped at 255, so `MlKemPublic` (1568 bytes) and
+//!   `MlKemCiphertext` (1568 bytes) could never receive a correctly sized input
 //!   from the loop at all.
 //!
 //! It nonetheless printed `ok` for any iteration count, at roughly 2.5M
@@ -147,8 +147,7 @@ fn build_corpus() -> Vec<Vec<u8>> {
     corpus.push(Vec::new());
     corpus.push(vec![0u8; 1]);
     corpus.push(vec![0xffu8; 32]);
-    corpus.push(vec![0u8; 1088]);
-    corpus.push(vec![0u8; 1184]);
+    corpus.push(vec![0u8; 1568]);
 
     corpus
 }
@@ -220,8 +219,7 @@ fn main() {
         let len = match rng.below(8) {
             0 => 0,
             1 => 1 + rng.below(31),
-            2 => 1088,
-            3 => 1184,
+            2 | 3 => 1568,
             _ => rng.below(2048),
         };
         let mut buf = vec![0u8; len];
