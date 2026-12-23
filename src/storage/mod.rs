@@ -292,9 +292,7 @@ mod tests {
         let mut store = MemoryStorage::default();
         assert!(store.abort(TransactionId(1)).is_err());
         let tx = store.begin().unwrap();
-        store
-            .put(tx, b"k", &StateBlob(b"kept".to_vec()))
-            .unwrap();
+        store.put(tx, b"k", &StateBlob(b"kept".to_vec())).unwrap();
         assert!(store.abort(TransactionId(tx.0.wrapping_add(9))).is_err());
         store.commit(tx).unwrap();
         assert_eq!(store.get(b"k").unwrap().unwrap().0, b"kept");

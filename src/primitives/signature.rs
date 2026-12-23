@@ -96,10 +96,7 @@ mod tests {
         let raw = pk.to_bytes();
         assert_ne!(raw, [0u8; 32]);
         assert_ne!(raw, [1u8; 32]);
-        assert_eq!(
-            SignaturePublic::from_bytes(&raw).unwrap().to_bytes(),
-            raw
-        );
+        assert_eq!(SignaturePublic::from_bytes(&raw).unwrap().to_bytes(), raw);
     }
 
     #[test]

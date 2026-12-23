@@ -580,10 +580,7 @@ mod tests {
             .put(tx, b"session", &StateBlob(b"secret-state".to_vec()))
             .unwrap();
         store.commit(tx).unwrap();
-        assert_eq!(
-            store.get(b"session").unwrap().unwrap().0,
-            b"secret-state"
-        );
+        assert_eq!(store.get(b"session").unwrap().unwrap().0, b"secret-state");
         assert_eq!(store.keys().unwrap(), vec![b"session".to_vec()]);
         let _ = fs::remove_file(path);
     }
@@ -621,9 +618,7 @@ mod tests {
         let path = temp_path("key-bounds");
         let mut store = EncryptedFileStorage::open(&path, [2u8; 32]).unwrap();
         let tx = store.begin().unwrap();
-        assert!(store
-            .put(tx, b"", &StateBlob(b"v".to_vec()))
-            .is_err());
+        assert!(store.put(tx, b"", &StateBlob(b"v".to_vec())).is_err());
         assert!(store
             .put(tx, &vec![7u8; MAX_KEY_LEN + 1], &StateBlob(b"v".to_vec()))
             .is_err());
