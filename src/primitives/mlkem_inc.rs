@@ -129,7 +129,22 @@ pub fn encaps2(secret: &EncapsSecret, ek_vector: &[u8]) -> Result<[u8; CT2_LEN],
     if sha3_256(&ek) != secret.hek {
         return Err(PrimitiveError::InvalidPublicKey);
     }
+    if !coefficients_reduced(ek_vector) {
+        return Err(PrimitiveError::InvalidPublicKey);
+    }
     pke_encrypt_ct2(ek_vector, &secret.coins, &secret.m)
+}
+
+/// FIPS 203 section 7.2, modulus check: every 12-bit coefficient of the key is
+/// below q, so that decoding and re-encoding gives the same bytes. The matching
+/// hash only proves the key is the one its owner sent, not that it is well
+/// formed. The key is public, so this may branch.
+fn coefficients_reduced(ek_vector: &[u8]) -> bool {
+    ek_vector.chunks_exact(3).all(|b| {
+        let low = u32::from(b[0]) | (u32::from(b[1] & 0x0f) << 8);
+        let high = u32::from(b[1] >> 4) | (u32::from(b[2]) << 4);
+        low < Q && high < Q
+    })
 }
 
 pub fn join_ct(ct1: &[u8; CT1_LEN], ct2: &[u8; CT2_LEN]) -> [u8; MLKEM1024_CIPHERTEXT_LEN] {
@@ -157,32 +172,57 @@ fn g_hash(m: &[u8; 32], hek: &[u8; 32]) -> ([u8; 32], [u8; 32]) {
     (k, r)
 }
 
+// Field arithmetic on secret values. Three rules, each from a published attack:
+//
+// - No division or remainder at run time. `x % Q` becomes a hardware divide at
+//   opt-level 0 and "z" on x86-64 and AArch64, and division time depends on its
+//   operands (KyberSlash, Bernstein et al. 2024).
+// - No branch on a secret. A comparison-and-mask can be turned back into a jump
+//   by the compiler (Purnal, "clangover", 2024; module-lattice 0.2.3 here), so
+//   the mask goes through `black_box`, which the optimiser cannot see through.
+// - Wrapping operations only. With `overflow-checks` on, as in dycrpt's release
+//   profile, each checked `+` or `-` is a branch, and one of them kept the
+//   compiler from making `fq_sub` branch-free.
+//
+// `scripts/ct_check.sh` checks the compiled code for all three.
+
+/// floor(2^32 / q), for Barrett reduction of a product of two field elements.
+const BARRETT_M: u64 = (1 << 32) / Q as u64;
+
+/// [0, 2q) to [0, q).
+#[inline(always)]
+fn reduce_once(x: u32) -> u16 {
+    let t = x.wrapping_sub(Q);
+    // All ones when t went below zero, that is when x < q.
+    let mask = core::hint::black_box(0u32.wrapping_sub(t >> 31));
+    t.wrapping_add(Q & mask) as u16
+}
+
+/// x mod q for x < q^2. The estimate of x / q is short by at most one, since
+/// x < 2^24 and BARRETT_M is short of 2^32 / q by less than one, so the
+/// remainder is below 2q. Checked for every such x by a test.
+#[inline(always)]
 fn barrett(x: u32) -> u16 {
-    (x % Q) as u16
+    let quotient = (u64::from(x).wrapping_mul(BARRETT_M) >> 32) as u32;
+    reduce_once(x.wrapping_sub(quotient.wrapping_mul(Q)))
 }
 
+#[inline(always)]
 fn fq_add(a: u16, b: u16) -> u16 {
-    let s = u32::from(a) + u32::from(b);
-    if s >= Q {
-        (s - Q) as u16
-    } else {
-        s as u16
-    }
+    reduce_once(u32::from(a).wrapping_add(u32::from(b)))
 }
 
+#[inline(always)]
 fn fq_sub(a: u16, b: u16) -> u16 {
-    if a >= b {
-        a - b
-    } else {
-        (u32::from(a) + Q - u32::from(b)) as u16
-    }
+    reduce_once(u32::from(a).wrapping_add(Q).wrapping_sub(u32::from(b)))
 }
 
+#[inline(always)]
 fn fq_mul(a: u16, b: u16) -> u16 {
-    barrett(u32::from(a) * u32::from(b))
+    barrett(u32::from(a).wrapping_mul(u32::from(b)))
 }
 
-fn bitrev7(x: usize) -> usize {
+const fn bitrev7(x: usize) -> usize {
     ((x >> 6) & 1)
         | (((x >> 5) & 1) << 1)
         | (((x >> 4) & 1) << 2)
@@ -192,37 +232,46 @@ fn bitrev7(x: usize) -> usize {
         | ((x & 1) << 6)
 }
 
-fn zeta_pow_bitrev() -> [u16; 128] {
-    let mut pow = [0u16; 128];
+/// zeta^k for k = 0..256, zeta = 17. Computed by the compiler, so the `%`
+/// here never runs on the device.
+const fn zeta_powers() -> [u16; 256] {
+    let mut pow = [0u16; 256];
     let mut curr = 1u32;
-    for p in &mut pow {
-        *p = curr as u16;
+    let mut i = 0;
+    while i < 256 {
+        pow[i] = curr as u16;
         curr = (curr * 17) % Q;
+        i += 1;
     }
+    pow
+}
+
+/// zeta^BitRev7(i).
+const ZETAS: [u16; 128] = {
+    let pow = zeta_powers();
     let mut out = [0u16; 128];
-    for i in 0..128 {
+    let mut i = 0;
+    while i < 128 {
         out[i] = pow[bitrev7(i)];
+        i += 1;
     }
     out
-}
+};
 
-fn gamma_table() -> [u16; 128] {
-    // ζ^{2 BitRev7(i) + 1}
-    let mut zpow = [0u16; 256];
-    let mut curr = 1u32;
-    for item in zpow.iter_mut() {
-        *item = curr as u16;
-        curr = (curr * 17) % Q;
+/// zeta^(2 BitRev7(i) + 1).
+const GAMMAS: [u16; 128] = {
+    let pow = zeta_powers();
+    let mut out = [0u16; 128];
+    let mut i = 0;
+    while i < 128 {
+        out[i] = pow[2 * bitrev7(i) + 1];
+        i += 1;
     }
-    let mut g = [0u16; 128];
-    for i in 0..128 {
-        g[i] = zpow[2 * bitrev7(i) + 1];
-    }
-    g
-}
+    out
+};
 
 fn ntt(f: &mut [u16; N]) {
-    let z = zeta_pow_bitrev();
+    let z = &ZETAS;
     let mut k = 1usize;
     let mut len = 128usize;
     while len >= 2 {
@@ -237,12 +286,12 @@ fn ntt(f: &mut [u16; N]) {
             }
             start += 2 * len;
         }
-        len /= 2;
+        len >>= 1;
     }
 }
 
 fn ntt_inv(f: &mut [u16; N]) {
-    let z = zeta_pow_bitrev();
+    let z = &ZETAS;
     let mut k = 127usize;
     let mut len = 2usize;
     while len <= 128 {
@@ -271,7 +320,7 @@ fn base_mul(a0: u16, a1: u16, b0: u16, b1: u16, gamma: u16) -> (u16, u16) {
 }
 
 fn multiply_ntts(a: &[u16; N], b: &[u16; N]) -> [u16; N] {
-    let g = gamma_table();
+    let g = &GAMMAS;
     let mut out = [0u16; N];
     for i in 0..128 {
         let (c0, c1) = base_mul(a[2 * i], a[2 * i + 1], b[2 * i], b[2 * i + 1], g[i]);
@@ -331,15 +380,15 @@ fn sample_cbd2(buf: &[u8; 128]) -> [u16; N] {
     let mut f = [0u16; N];
     for (i, coeff) in f.iter_mut().enumerate() {
         let bit_off = 4 * i;
-        let byte = buf[bit_off / 8];
-        let shift = bit_off % 8;
+        let byte = buf[bit_off >> 3];
+        let shift = bit_off & 7;
         let bits = if shift <= 4 {
             (byte >> shift) & 0x0f
         } else {
-            ((byte >> shift) | (buf[bit_off / 8 + 1] << (8 - shift))) & 0x0f
+            ((byte >> shift) | (buf[(bit_off >> 3) + 1] << (8 - shift))) & 0x0f
         };
-        let x = (bits & 1) + ((bits >> 1) & 1);
-        let y = ((bits >> 2) & 1) + ((bits >> 3) & 1);
+        let x = (bits & 1).wrapping_add((bits >> 1) & 1);
+        let y = ((bits >> 2) & 1).wrapping_add((bits >> 3) & 1);
         *coeff = fq_sub(x as u16, y as u16);
     }
     f
@@ -348,8 +397,9 @@ fn sample_cbd2(buf: &[u8; 128]) -> [u16; N] {
 fn sample_vec_cbd(coins: &[u8; 32], start_n: u8) -> [[u16; N]; K] {
     let mut v = [[0u16; N]; K];
     for (i, slot) in v.iter_mut().enumerate() {
-        let buf = prf_eta2(coins, start_n + i as u8);
+        let mut buf = prf_eta2(coins, start_n + i as u8);
         *slot = sample_cbd2(&buf);
+        buf.zeroize();
     }
     v
 }
@@ -361,12 +411,12 @@ fn compress(x: u16, d: u32) -> u16 {
     const DIV_SHIFT: u32 = 34;
     const DIV_MUL: u64 = (1u64 << 34) / Q as u64;
     let q_half = (u64::from(Q) + 1) >> 1;
-    let y = (((u64::from(x) << d) + q_half) * DIV_MUL) >> DIV_SHIFT;
+    let y = ((u64::from(x) << d).wrapping_add(q_half)).wrapping_mul(DIV_MUL) >> DIV_SHIFT;
     (y as u16) & ((1u16 << d) - 1)
 }
 
 fn decompress(y: u16, d: u32) -> u16 {
-    let t = (u32::from(y) * Q + (1 << (d - 1))) >> d;
+    let t = u32::from(y).wrapping_mul(Q).wrapping_add(1 << (d - 1)) >> d;
     t as u16
 }
 
@@ -377,7 +427,7 @@ fn byte_encode_d(coeffs: &[u16], d: u32) -> Vec<u8> {
         for b in 0..d as usize {
             let bit = ((c >> b) & 1) as u8;
             let pos = i * d as usize + b;
-            out[pos / 8] |= bit << (pos % 8);
+            out[pos >> 3] |= bit << (pos & 7);
         }
     }
     out
@@ -389,7 +439,7 @@ fn byte_decode_d(data: &[u8], d: u32, n: usize) -> Vec<u16> {
         let mut c = 0u16;
         for b in 0..d as usize {
             let pos = i * d as usize + b;
-            let bit = (data[pos / 8] >> (pos % 8)) & 1;
+            let bit = (data[pos >> 3] >> (pos & 7)) & 1;
             c |= u16::from(bit) << b;
         }
         *coeff = c;
@@ -416,17 +466,23 @@ fn pke_encrypt_ct1(
             // Match ml-kem matrix_sample_ntt(rho, transpose=true):
             // Â^T[i][j] = SampleNTT(XOF(ρ, i, j)).
             let a_ji = sample_ntt(rho, i as u8, j as u8);
-            let prod = multiply_ntts(&a_ji, r_j);
+            let mut prod = multiply_ntts(&a_ji, r_j);
             for (acc_t, prod_t) in acc.iter_mut().zip(prod.iter()) {
                 *acc_t = fq_add(*acc_t, *prod_t);
             }
+            prod.zeroize();
         }
         ntt_inv(&mut acc);
         for (u_t, (acc_t, e_t)) in u[i].iter_mut().zip(acc.iter().zip(e1[i].iter())) {
             *u_t = fq_add(*acc_t, *e_t);
         }
+        acc.zeroize();
     }
     let _ = m;
+    let (mut r, mut e1) = (r, e1);
+    r.zeroize();
+    e1.zeroize();
+    r_hat.zeroize();
     let mut packed = [0u8; CT1_LEN];
     for i in 0..K {
         let mut c = [0u16; N];
@@ -436,6 +492,7 @@ fn pke_encrypt_ct1(
         let enc = byte_encode_d(&c, DU);
         packed[i * U_LEN..(i + 1) * U_LEN].copy_from_slice(&enc);
     }
+    u.zeroize();
     Ok(packed)
 }
 
@@ -445,8 +502,9 @@ fn pke_encrypt_ct2(
     m: &[u8; 32],
 ) -> Result<[u8; CT2_LEN], PrimitiveError> {
     let r = sample_vec_cbd(coins, 0);
-    let e2_buf = prf_eta2(coins, 2 * K as u8);
-    let e2 = sample_cbd2(&e2_buf);
+    let mut e2_buf = prf_eta2(coins, 2 * K as u8);
+    let mut e2 = sample_cbd2(&e2_buf);
+    e2_buf.zeroize();
     let mut r_hat = r;
     for p in &mut r_hat {
         ntt(p);
@@ -459,15 +517,16 @@ fn pke_encrypt_ct2(
     }
     let mut acc = [0u16; N];
     for j in 0..K {
-        let prod = multiply_ntts(&t_hat[j], &r_hat[j]);
+        let mut prod = multiply_ntts(&t_hat[j], &r_hat[j]);
         for t in 0..N {
             acc[t] = fq_add(acc[t], prod[t]);
         }
+        prod.zeroize();
     }
     ntt_inv(&mut acc);
     let mut mu = [0u16; N];
     for i in 0..N {
-        let bit = (m[i / 8] >> (i % 8)) & 1;
+        let bit = (m[i >> 3] >> (i & 7)) & 1;
         mu[i] = decompress(u16::from(bit), 1);
     }
     let mut v = [0u16; N];
@@ -475,6 +534,12 @@ fn pke_encrypt_ct2(
         v[t] = fq_add(fq_add(acc[t], e2[t]), mu[t]);
         v[t] = compress(v[t], DV);
     }
+    let mut r = r;
+    r.zeroize();
+    r_hat.zeroize();
+    e2.zeroize();
+    acc.zeroize();
+    mu.zeroize();
     let enc = byte_encode_d(&v, DV);
     let mut out = [0u8; CT2_LEN];
     out.copy_from_slice(&enc);
@@ -484,7 +549,73 @@ fn pke_encrypt_ct2(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::primitives::kem::MlKemSecret;
+    use crate::primitives::kem::{MlKemPublic, MlKemSecret};
+
+    /// A key whose hash matches but whose coefficients are not reduced is
+    /// refused, as ML-KEM.Encaps requires. Each of the two coefficients packed
+    /// in three bytes is tried at q (the smallest bad value) and 4095.
+    #[test]
+    fn encaps2_refuses_a_key_with_an_unreduced_coefficient() {
+        let pk = MlKemSecret::from_seed_bytes([5; 64]).public_key().unwrap();
+        let (header, t) = header_from_ek(pk.as_bytes());
+        let (state, _, _) = encaps1(&header).unwrap();
+        encaps2(&state, &t).unwrap();
+        for (at, bad) in [
+            (0usize, Q as u16),
+            (1, Q as u16),
+            (1533, 4095),
+            (1534, 4095),
+        ] {
+            let mut ek = *pk.as_bytes();
+            let i = at / 3 * 3;
+            let (lo, hi) = (
+                u16::from(ek[i]) | (u16::from(ek[i + 1] & 0x0f) << 8),
+                u16::from(ek[i + 1] >> 4) | (u16::from(ek[i + 2]) << 4),
+            );
+            let (lo, hi) = if at % 3 == 0 { (bad, hi) } else { (lo, bad) };
+            ek[i] = lo as u8;
+            ek[i + 1] = ((lo >> 8) as u8 & 0x0f) | ((hi as u8 & 0x0f) << 4);
+            ek[i + 2] = (hi >> 4) as u8;
+            assert!(
+                MlKemPublic::from_bytes(&ek).is_err(),
+                "ml-kem refuses it too"
+            );
+            let (header, t) = header_from_ek(&ek);
+            let (state, _, _) = encaps1(&header).unwrap();
+            assert_eq!(encaps2(&state, &t), Err(PrimitiveError::InvalidPublicKey));
+        }
+    }
+
+    /// Barrett reduction against the remainder operator, for every product of
+    /// two field elements there is.
+    #[test]
+    fn barrett_equals_remainder_for_every_product() {
+        for x in 0..Q * Q {
+            assert_eq!(u32::from(barrett(x)), x % Q, "{x}");
+        }
+    }
+
+    #[test]
+    fn add_and_sub_equal_modular_arithmetic_everywhere() {
+        for a in 0..Q as u16 {
+            for b in 0..Q as u16 {
+                let (x, y) = (u32::from(a), u32::from(b));
+                assert_eq!(u32::from(fq_add(a, b)), (x + y) % Q);
+                assert_eq!(u32::from(fq_sub(a, b)), (x + Q - y) % Q);
+            }
+        }
+    }
+
+    /// The tables computed at compile time against a direct computation.
+    #[test]
+    fn twiddle_tables_are_powers_of_seventeen() {
+        let power = |e: usize| (0..e).fold(1u32, |p, _| p * 17 % Q) as u16;
+        for i in 0..128 {
+            assert_eq!(ZETAS[i], power(bitrev7(i)));
+            assert_eq!(GAMMAS[i], power(2 * bitrev7(i) + 1));
+        }
+        assert_eq!(power(256), 1, "17 has order 256 mod q");
+    }
 
     /// The reciprocal stands in for a division. Compare it with the formula
     /// itself, round(2^d / q * x) mod 2^d, for every input there is.
