@@ -48,7 +48,7 @@ cargo clippy --all-targets --all-features -- -D warnings
 cargo test --all-targets --all-features -- --skip ten_thousand
 ```
 
-MSRV 1.85. Windows GNU hosts need `rust-lld` (see `rust-toolchain.toml`).
+MSRV 1.87. Windows GNU hosts need `rust-lld` (see `rust-toolchain.toml`).
 
 ## Policy
 

@@ -2,7 +2,7 @@
 name = "crypto-parity"
 version = "0.1.0"
 edition = "2021"
-rust-version = "1.85"
+rust-version = "1.87"
 license = "MIT OR Apache-2.0"
 description = "Behavioral/security parity harness for VoiceChatCrypto (libsignal adapter isolated, not linked)"
 publish = false

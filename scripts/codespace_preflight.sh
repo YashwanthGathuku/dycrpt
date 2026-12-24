@@ -36,10 +36,10 @@ check_cmd() {
 
 RUSTC_VER="$(rustc --version 2>&1 || true)"
 CARGO_VER="$(cargo --version 2>&1 || true)"
-if [[ "$RUSTC_VER" == *'1.85.0'* ]] && [[ "$CARGO_VER" == *'1.85.0'* ]]; then
-  record HAS_RUSTC_185 1 "$RUSTC_VER / $CARGO_VER"
+if [[ "$RUSTC_VER" == *'1.87.0'* ]] && [[ "$CARGO_VER" == *'1.87.0'* ]]; then
+  record HAS_RUSTC_187 1 "$RUSTC_VER / $CARGO_VER"
 else
-  record HAS_RUSTC_185 0 "need rustc and cargo 1.85.0; got rustc='$RUSTC_VER' cargo='$CARGO_VER'"
+  record HAS_RUSTC_187 0 "need rustc and cargo 1.87.0; got rustc='$RUSTC_VER' cargo='$CARGO_VER'"
 fi
 
 NIGHTLY_VER="$(rustc +nightly-2026-08-20 --version 2>&1 || true)"

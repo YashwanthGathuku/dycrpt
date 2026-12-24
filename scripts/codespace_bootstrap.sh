@@ -15,9 +15,9 @@ sudo DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
   default-jre-headless
 
 printf '\n== exact stable toolchain ==\n'
-rustup toolchain install 1.85.0 --profile minimal \
+rustup toolchain install 1.87.0 --profile minimal \
   --component rustfmt --component clippy --component rust-src
-rustup override set 1.85.0
+rustup override set 1.87.0
 rustc --version --verbose
 cargo --version
 
@@ -39,7 +39,7 @@ install_cargo_tool() {
 }
 
 # cargo-fuzz is invoked as `cargo fuzz`, not merely as a PATH binary name.
-# Its crates.io lockfile currently needs a rustc newer than the 1.85 project
+# Its crates.io lockfile currently needs a rustc newer than the 1.87 project
 # override, so the binary is built with the already-installed assurance nightly.
 ensure_cargo_subcommand() {
   local subcmd="$1"

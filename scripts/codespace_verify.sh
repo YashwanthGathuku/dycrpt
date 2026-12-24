@@ -72,19 +72,19 @@ fi
 
 # Core compile/lint/test suite. verify.sh itself collects all independent core
 # failures, so a rustfmt issue no longer hides test/release/fuzz-host failures.
-if require_or_skip core-verify HAS_RUSTC_185; then
+if require_or_skip core-verify HAS_RUSTC_187; then
   run_logged core-verify bash scripts/verify.sh
 fi
 
 # Explicit Header Encryption regression gate.
-if require_or_skip header-encryption HAS_RUSTC_185; then
+if require_or_skip header-encryption HAS_RUSTC_187; then
   run_logged header-encryption \
     cargo test --locked --release --features header-encrypt \
       ratchet::header_encrypt::tests:: -- --nocapture
 fi
 
 # Explicit P02 concurrency gate.
-if require_or_skip concurrency HAS_RUSTC_185; then
+if require_or_skip concurrency HAS_RUSTC_187; then
   run_logged concurrency \
     cargo test --locked --release --test p02_concurrency \
       --features 'ffi header-encrypt' -- --nocapture
@@ -147,7 +147,7 @@ done
 # Statistical timing leakage smoke on the actual Codespace CPU.
 TIMING_SAMPLES=50000
 if [[ "$FULL" == "1" ]]; then TIMING_SAMPLES=500000; fi
-if require_or_skip ct-timing HAS_RUSTC_185 HAS_TASKSET; then
+if require_or_skip ct-timing HAS_RUSTC_187 HAS_TASKSET; then
   run_logged ct-timing \
     bash -lc "cargo build --locked --release --bin ct_timing && taskset -c 0 target/release/ct_timing --samples $TIMING_SAMPLES --warmup 20000 --max-t 10"
 fi
