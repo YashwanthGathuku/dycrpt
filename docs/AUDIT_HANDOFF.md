@@ -33,4 +33,4 @@ cargo clippy --all-targets --all-features -- -D warnings
 
 ## Known unreviewed dependencies
 
-`ml-kem` 0.3.2 states it has never been independently audited.
+`ml-kem` 0.3.4 states it has never been independently audited.

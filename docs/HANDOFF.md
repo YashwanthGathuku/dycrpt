@@ -25,7 +25,7 @@ If a task needs libsignal as a reference, keep that adapter in a **separate AGPL
 
 Clean-room implementation of:
 
-- **PQXDH Rev 3** + real **ML-KEM-1024** (`ml-kem` 0.3.2)
+- **PQXDH Rev 3** + real **ML-KEM-1024** (`ml-kem` 0.3.4)
 - **XEd25519** (same identity key as X25519)
 - **Classical Double Ratchet Rev 4**
 - Optional **header encryption** (`--features header-encrypt`)
@@ -124,7 +124,7 @@ Evidence log: [`TEST_EVIDENCE.md`](TEST_EVIDENCE.md). Scorecard: [`../crypto-par
 - **Encaps1** (`mlkem_inc.rs`) is security-critical lattice code we wrote. Tests match `ml-kem` Encrypt; no independent review; not lab-CT.
 - **Hybrid** is real but experimental. Do not put it first in `PROFILE_PREFERENCE` again.
 - **Sesame retry** is fake (`[9u8; 32]`). Leave disabled.
-- **`ml-kem` 0.3.2** unaudited upstream.
+- **`ml-kem` 0.3.4** unaudited upstream.
 - **Bob DH = `SPK_B`** (`engine` ~signed.secret → `init_bob_ratchet`). Do not “simplify” to a fresh DH.
 - **Do not compare** VoiceChatCrypto ciphertext to libsignal ciphertext. Different encodings. Goal is security-property parity.
 - `PRODUCTION.md` / `AUDIT_SCOPE.md` define `PRODUCTION_READY := external audit ∧ …`. Green tests do not flip it.

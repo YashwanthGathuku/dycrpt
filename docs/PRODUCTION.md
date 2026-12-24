@@ -34,8 +34,8 @@ Compilation and green tests do not flip that bit.
 | Item | Why |
 |------|-----|
 | Independent cryptography review | Required by `AUDIT_SCOPE.md`. Packet: `AUDIT_HANDOFF.md` |
-| `ml-kem` 0.3.2 unaudited | Upstream statement |
-| Encaps1 side-channel lab eval | Our lattice path is not a constant-time audited implementation |
+| `ml-kem` 0.3.4 unaudited | Upstream statement |
+| Encaps1 side-channel lab eval | Compiled code is checked for division, secret branches and addresses, and timing (`CONSTANT_TIME_REVIEW_2026_12_24.md`); no laboratory evaluation, no tracing on arm64 |
 | TEE-backed monotonic counter | `MemoryCounter` is in-process only |
 | Physical Android/iOS interop | Build notes exist; devices not run |
 | Parent VoiceChat app | Not in this workspace |

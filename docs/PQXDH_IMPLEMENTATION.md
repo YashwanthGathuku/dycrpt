@@ -48,7 +48,7 @@
 
 ## Known Limitations of the Current Snapshot
 
-1. **ML-KEM crate** — `ml-kem` 0.3.2 is linked (Apache-2.0 OR MIT). The crate itself is **not independently audited** (upstream warning).
+1. **ML-KEM crate** — `ml-kem` 0.3.4 is linked (Apache-2.0 OR MIT). The crate itself is **not independently audited** (upstream warning).
 2. **Transactional persistence** — `PrekeyStore` consumption is in-memory atomic; durable crash-safe storage is the `TransactionalStorage` trait + `MemoryStorage` tests, not a mobile DB.
 3. **Not production-ready** until independent expert review.
 

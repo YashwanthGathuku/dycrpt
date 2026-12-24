@@ -20,7 +20,7 @@
 | X25519 | `x25519-dalek` | 2.0.1 | BSD-3-Clause | Diffie-Hellman (RFC 7748). `static_secrets` + `zeroize` |
 | Curve ops / XEdDSA support | `curve25519-dalek` | 4.1 | BSD-3-Clause | Underlying field/group arithmetic; used for XEdDSA key conversion per public XEdDSA spec |
 | Signatures (EdDSA / XEdDSA) | `ed25519-dalek` | 2.1 | BSD-3-Clause | Ed25519; XEdDSA constructed on top using public specification + dalek primitives |
-| ML-KEM (FIPS 203) | `ml-kem` | 0.3.2 | Apache-2.0 OR MIT | Pure-Rust FIPS 203 ML-KEM-1024 (linked; not a test double) |
+| ML-KEM (FIPS 203) | `ml-kem` | 0.3.4 | Apache-2.0 OR MIT | Pure-Rust FIPS 203 ML-KEM-1024 (linked; not a test double) |
 | HKDF | `hkdf` | 0.12 | Apache-2.0 OR MIT | RFC 5869 |
 | HMAC | `hmac` | 0.12 | Apache-2.0 OR MIT | RFC 2104 |
 | SHA-256 / SHA-512 | `sha2` | 0.10 | Apache-2.0 OR MIT | FIPS 180-4 |

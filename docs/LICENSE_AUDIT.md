@@ -1,7 +1,7 @@
 # LICENSE_AUDIT.md
 
 **Repository:** voicechat-crypto  
-**Audit date:** 2026-08-17 (amended after `ml-kem` 0.3.2 was linked)  
+**Audit date:** 2026-08-17 (amended after `ml-kem` 0.3.2 was linked, and on 2026-12-24 for `ml-kem` 0.3.4)  
 **Goal:** Ensure the final library is permissively licensable (MIT / Apache-2.0 dual or equivalent). Reject any AGPL, GPL, LGPL, or other reciprocal license unless explicitly approved in writing.
 
 ## Summary Decision
@@ -13,7 +13,11 @@ No AGPL/GPL/LGPL runtime dependency is present.
 
 | Component | Purpose | License | Runtime? | Acceptable? |
 | --------- | ------- | ------- | -------- | ----------- |
-| `ml-kem` 0.3.2 | FIPS 203 ML-KEM-1024 | Apache-2.0 OR MIT | Yes | **Yes** |
+| `ml-kem` 0.3.4 | FIPS 203 ML-KEM-1024 | Apache-2.0 OR MIT | Yes | **Yes** |
+| `module-lattice` 0.2.4, `ctutils` 0.4.9, `cmov` 0.5.4 | ML-KEM arithmetic and constant-time selection (via `ml-kem`) | Apache-2.0 OR MIT | Yes | **Yes** |
+| `sha3` 0.12.0, `keccak` 0.2.2 | SHA-3 inside `ml-kem` 0.3.4 | Apache-2.0 OR MIT | Yes | **Yes** |
+| `libcrux-ml-kem` 0.0.13 | Comparison oracle in `tools/ct-check` only, not linked into the library | Apache-2.0 | No | **Yes** |
+| `cc` 1.x | Builds the Valgrind shim in `tools/ct-check` only | Apache-2.0 OR MIT | No | **Yes** |
 | `x25519-dalek` 2.0.0 | X25519 (RFC 7748) | BSD-3-Clause | Yes | **Yes** |
 | `curve25519-dalek` 4.1.1 | Edwards ops for XEd25519 | BSD-3-Clause | Yes | **Yes** |
 | `ed25519-dalek` 2.1.0 | Ed25519 helper (non-PQXDH) | BSD-3-Clause | Yes | **Yes** |
