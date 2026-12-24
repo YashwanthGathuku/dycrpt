@@ -1,0 +1,28 @@
+# The matrix A is expanded from rho, which is part of the public key. FIPS 203
+# Algorithm 7 (SampleNTT) is rejection sampling and may branch on it. Memcheck
+# reports it only because rho is derived from the secret seed during key
+# generation, and decapsulation rebuilds the key from that seed every time.
+{
+   public-matrix-sample-ntt-branch
+   Memcheck:Cond
+   ...
+   fun:*sample_ntt*
+}
+{
+   public-matrix-sample-ntt-address
+   Memcheck:Value8
+   ...
+   fun:*sample_ntt*
+}
+{
+   public-matrix-rej-uniform-branch
+   Memcheck:Cond
+   ...
+   fun:*rej_uniform*
+}
+{
+   public-matrix-rej-uniform-address
+   Memcheck:Value8
+   ...
+   fun:*rej_uniform*
+}

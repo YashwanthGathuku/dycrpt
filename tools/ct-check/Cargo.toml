@@ -1,0 +1,33 @@
+# Side-channel and cross-implementation checks for dycrpt's ML-KEM code.
+# A separate workspace, so neither its dependencies nor its unsafe FFI reach
+# the library's own lockfile. See docs/CONSTANT_TIME_REVIEW_2026_12_24.md.
+[workspace]
+
+[package]
+name = "ct-check"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.87"
+license = "MIT OR Apache-2.0"
+publish = false
+
+[dependencies]
+voicechat_crypto = { path = "../..", features = ["hybrid"] }
+# The comparison oracle: Cryspen's formally verified ML-KEM, Apache-2.0. It
+# needs Rust 1.88, so it is kept out of the Valgrind harness, which is built
+# with dycrpt's own compiler.
+libcrux-ml-kem = { version = "0.0.13", optional = true, default-features = false, features = ["mlkem1024", "std"] }
+
+[features]
+crosscheck = ["dep:libcrux-ml-kem"]
+
+[[bin]]
+name = "mlkem_crosscheck"
+required-features = ["crosscheck"]
+
+[build-dependencies]
+cc = "1"
+
+[profile.release]
+debug = "line-tables-only"
+overflow-checks = true

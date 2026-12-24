@@ -10,15 +10,24 @@ permissions:
 
 jobs:
   timing:
-    name: timing-${{ matrix.arch }}
+    name: timing-${{ matrix.arch }}-${{ matrix.probe }}
     strategy:
       fail-fast: false
       matrix:
+        arch: [x86_64, aarch64]
+        probe: [x25519, mlkem-encaps, mlkem-decaps]
         include:
           - arch: x86_64
             runner: ubuntu-24.04
           - arch: aarch64
             runner: ubuntu-24.04-arm
+          - probe: x25519
+            samples: 500000
+          # One ML-KEM operation per sample, about 0.1 to 0.2 ms each.
+          - probe: mlkem-encaps
+            samples: 200000
+          - probe: mlkem-decaps
+            samples: 200000
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 35
     steps:
@@ -27,8 +36,8 @@ jobs:
           persist-credentials: false
       - name: Install pinned Rust
         run: |
-          rustup toolchain install 1.85.0 --profile minimal
-          rustup default 1.85.0
+          rustup toolchain install 1.87.0 --profile minimal
+          rustup default 1.87.0
       - name: Build timing probe
         run: cargo build --locked --release --bin ct_timing
       - name: Run repeated pinned-core Welch t-test
@@ -37,14 +46,15 @@ jobs:
           set -euo pipefail
           mkdir -p timing-evidence/raw
           for run in 1 2 3 4 5; do
-            echo "timing run $run on $(uname -m)"
-            taskset -c 0 target/release/ct_timing \
-              --samples 500000 --warmup 50000 --max-t 10 \
+            echo "timing run $run of ${{ matrix.probe }} on $(uname -m)"
+            taskset -c 0 target/release/ct_timing --probe ${{ matrix.probe }} \
+              --samples ${{ matrix.samples }} --warmup 50000 --max-t 10 \
               | tee "timing-evidence/raw/run-${run}.json"
           done
       - name: Aggregate exact-commit timing evidence
         env:
           EXPECTED_ARCH: ${{ matrix.arch }}
+          EXPECTED_PROBE: ${{ matrix.probe }}
           COMMIT_SHA: ${{ github.sha }}
         run: |
           python3 - <<'PY'
@@ -55,6 +65,8 @@ jobs:
                   row=json.load(f)
               if not row.get('passed'):
                   raise SystemExit(f'failed timing run: {path}')
+              if row.get('probe') != os.environ['EXPECTED_PROBE']:
+                  raise SystemExit(f'wrong probe in {path}: {row.get("probe")}')
               rows.append(row)
           if len(rows) != 5:
               raise SystemExit('expected exactly five timing runs')
@@ -67,6 +79,7 @@ jobs:
               'schema':'dycrpt-constant-time-evidence-v1',
               'commit':os.environ['COMMIT_SHA'],
               'arch':expected,
+              'probe':os.environ['EXPECTED_PROBE'],
               'machine':machine,
               'runs':len(rows),
               'samples_per_run':rows[0]['samples'],
@@ -82,7 +95,28 @@ jobs:
       - name: Upload timing evidence
         uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6.0.0
         with:
-          name: constant-time-${{ matrix.arch }}-${{ github.sha }}
+          name: constant-time-${{ matrix.arch }}-${{ matrix.probe }}-${{ github.sha }}
           path: timing-evidence/
           if-no-files-found: error
           retention-days: 90
+
+  # Division in the compiled code (x86-64 and arm64), secret-dependent branches
+  # and addresses under Valgrind (x86-64), and agreement with libcrux-ml-kem.
+  # See docs/CONSTANT_TIME_REVIEW_2026_12_24.md.
+  secret-tracing:
+    name: secret-tracing
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+      - name: Install tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y valgrind llvm
+          rustup toolchain install 1.87.0 --profile minimal --target aarch64-linux-android
+          rustup toolchain install stable --profile minimal
+          rustup default 1.87.0
+      - name: Division scan, Valgrind and libcrux comparison
+        run: CT_ROUNDS=200000 scripts/ct_check.sh

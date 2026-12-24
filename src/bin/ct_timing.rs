@@ -1,16 +1,26 @@
-//! Dudect-style statistical timing experiment for secret-dependent X25519 work.
+//! Dudect-style statistical timing experiment (Reparaz, Balasch and
+//! Verbauwhede, "Dude, is my code constant time?", 2017).
 //!
 //! This is an empirical leakage detector, not a proof of constant time. Run it
-//! on quiet, pinned physical x86_64 and ARM64 cores in release mode. It compares
-//! two fixed secret classes under a common public input and fails when the
-//! absolute Welch t statistic exceeds the configured threshold.
+//! on quiet, pinned physical x86_64 and ARM64 cores in release mode. Each probe
+//! times two classes of secret input under a common public input and fails when
+//! the absolute Welch t statistic exceeds the configured threshold.
+//!
+//! - `x25519` (default): two fixed secret scalars.
+//! - `mlkem-encaps`: dycrpt's own encapsulation, a fixed message against a
+//!   fresh random message each time.
+//! - `mlkem-decaps`: decapsulation of a valid ciphertext against random,
+//!   invalid ones. A difference would tell an attacker whether a ciphertext was
+//!   accepted, the oracle behind most chosen-ciphertext attacks on ML-KEM.
 
 use std::hint::black_box;
 use std::time::Instant;
 
+use voicechat_crypto::primitives::kem::{MlKemCiphertext, MlKemSecret, MLKEM1024_CIPHERTEXT_LEN};
+use voicechat_crypto::primitives::mlkem_inc::{
+    encaps1_with_m, encaps2, header_from_ek, join_ct, parse_header,
+};
 use voicechat_crypto::primitives::x25519::{X25519Public, X25519Secret};
-
-const OPS_PER_SAMPLE: usize = 16;
 
 #[derive(Default)]
 struct OnlineStats {
@@ -60,7 +70,131 @@ fn arg_value(name: &str) -> Option<String> {
     None
 }
 
+fn xorshift(state: &mut u64) -> u64 {
+    *state ^= *state << 13;
+    *state ^= *state >> 7;
+    *state ^= *state << 17;
+    *state
+}
+
+fn random_bytes<const L: usize>(state: &mut u64) -> [u8; L] {
+    let mut out = [0u8; L];
+    for chunk in out.chunks_mut(8) {
+        let word = xorshift(state).to_le_bytes();
+        chunk.copy_from_slice(&word[..chunk.len()]);
+    }
+    out
+}
+
+/// Time `run` on inputs of two classes, in random order. Inputs are made before
+/// the clock starts.
+fn experiment<I>(
+    samples: usize,
+    warmup: usize,
+    ops: usize,
+    mut input: impl FnMut(usize, &mut u64) -> I,
+    mut run: impl FnMut(&I),
+) -> [OnlineStats; 2] {
+    let mut prng = 0x9e37_79b9_7f4a_7c15u64;
+    for i in 0..warmup {
+        run(&input(i & 1, &mut prng));
+    }
+    let mut classes = [OnlineStats::default(), OnlineStats::default()];
+    for _ in 0..samples {
+        // Randomized class order reduces slow thermal/frequency drift from being
+        // correlated with a particular secret class.
+        let class = (xorshift(&mut prng) & 1) as usize;
+        let inputs: Vec<I> = (0..ops).map(|_| input(class, &mut prng)).collect();
+        let start = Instant::now();
+        for item in &inputs {
+            run(item);
+        }
+        let ns_per_op = start.elapsed().as_nanos() as f64 / ops as f64;
+        classes[class].push(ns_per_op);
+    }
+    classes
+}
+
+fn x25519(samples: usize, warmup: usize) -> ([OnlineStats; 2], usize) {
+    let secrets = [
+        X25519Secret::from_bytes([0x00; 32]),
+        X25519Secret::from_bytes([0xff; 32]),
+    ];
+    let mut base = [0u8; 32];
+    base[0] = 9;
+    let public = X25519Public::from_bytes(base).expect("X25519 basepoint must be valid");
+    let ops = 16;
+    let stats = experiment(
+        samples,
+        warmup,
+        ops,
+        |class, _| class,
+        |&class| {
+            let output = secrets[class]
+                .diffie_hellman_checked(black_box(&public))
+                .expect("basepoint DH must be contributory");
+            black_box(output);
+        },
+    );
+    (stats, ops)
+}
+
+fn mlkem_key() -> MlKemSecret {
+    MlKemSecret::from_seed_bytes(core::array::from_fn(|i| (i as u8).wrapping_mul(29)))
+}
+
+fn mlkem_encaps(samples: usize, warmup: usize) -> ([OnlineStats; 2], usize) {
+    let pk = mlkem_key().public_key().expect("public key");
+    let (header, t) = header_from_ek(pk.as_bytes());
+    let (rho, hek) = parse_header(&header).expect("header");
+    let stats = experiment(
+        samples,
+        warmup,
+        1,
+        |class, prng| {
+            if class == 0 {
+                [0x5a; 32]
+            } else {
+                random_bytes::<32>(prng)
+            }
+        },
+        |m| {
+            let (state, ct1, key) = encaps1_with_m(rho, hek, black_box(*m)).expect("encaps1");
+            let ct2 = encaps2(&state, &t).expect("encaps2");
+            black_box((ct1, ct2, key));
+        },
+    );
+    (stats, 1)
+}
+
+fn mlkem_decaps(samples: usize, warmup: usize) -> ([OnlineStats; 2], usize) {
+    let sk = mlkem_key();
+    let pk = sk.public_key().expect("public key");
+    let (header, t) = header_from_ek(pk.as_bytes());
+    let (rho, hek) = parse_header(&header).expect("header");
+    let (state, ct1, _) = encaps1_with_m(rho, hek, [3; 32]).expect("encaps1");
+    let valid = join_ct(&ct1, &encaps2(&state, &t).expect("encaps2"));
+    let stats = experiment(
+        samples,
+        warmup,
+        1,
+        |class, prng| {
+            let bytes = if class == 0 {
+                valid
+            } else {
+                random_bytes::<MLKEM1024_CIPHERTEXT_LEN>(prng)
+            };
+            MlKemCiphertext::from_bytes(&bytes).expect("ciphertext length")
+        },
+        |ct| {
+            black_box(sk.decapsulate(black_box(ct)).expect("decapsulate"));
+        },
+    );
+    (stats, 1)
+}
+
 fn main() {
+    let probe = arg_value("--probe").unwrap_or_else(|| "x25519".into());
     let samples: usize = arg_value("--samples")
         .and_then(|v| v.parse().ok())
         .unwrap_or(250_000);
@@ -76,42 +210,15 @@ fn main() {
         std::process::exit(2);
     }
 
-    let secret_a = X25519Secret::from_bytes([0x00; 32]);
-    let secret_b = X25519Secret::from_bytes([0xff; 32]);
-    let mut base = [0u8; 32];
-    base[0] = 9;
-    let public = X25519Public::from_bytes(base).expect("X25519 basepoint must be valid");
-
-    for i in 0..warmup {
-        let secret = if i & 1 == 0 { &secret_a } else { &secret_b };
-        let output = secret
-            .diffie_hellman_checked(black_box(&public))
-            .expect("basepoint DH must be contributory");
-        black_box(output);
-    }
-
-    let mut classes = [OnlineStats::default(), OnlineStats::default()];
-    let mut prng = 0x9e37_79b9_7f4a_7c15u64;
-
-    for _ in 0..samples {
-        // Randomized class order reduces slow thermal/frequency drift from being
-        // correlated with a particular secret class.
-        prng ^= prng << 13;
-        prng ^= prng >> 7;
-        prng ^= prng << 17;
-        let class = (prng & 1) as usize;
-        let secret = if class == 0 { &secret_a } else { &secret_b };
-
-        let start = Instant::now();
-        for _ in 0..OPS_PER_SAMPLE {
-            let output = secret
-                .diffie_hellman_checked(black_box(&public))
-                .expect("basepoint DH must be contributory");
-            black_box(output);
+    let (classes, ops_per_sample) = match probe.as_str() {
+        "x25519" => x25519(samples, warmup),
+        "mlkem-encaps" => mlkem_encaps(samples, warmup),
+        "mlkem-decaps" => mlkem_decaps(samples, warmup),
+        _ => {
+            eprintln!("unknown probe; use x25519, mlkem-encaps or mlkem-decaps");
+            std::process::exit(2);
         }
-        let ns_per_op = start.elapsed().as_nanos() as f64 / OPS_PER_SAMPLE as f64;
-        classes[class].push(ns_per_op);
-    }
+    };
 
     let t = welch_t(&classes[0], &classes[1]);
     let abs_t = t.abs();
@@ -121,7 +228,7 @@ fn main() {
         concat!(
             "{{\"schema\":\"dycrpt-ct-v1\",",
             "\"arch\":\"{}\",\"os\":\"{}\",",
-            "\"probe\":\"x25519-secret-class\",",
+            "\"probe\":\"{}\",",
             "\"samples\":{},\"ops_per_sample\":{},",
             "\"class0_n\":{},\"class1_n\":{},",
             "\"class0_mean_ns\":{:.6},\"class1_mean_ns\":{:.6},",
@@ -129,8 +236,9 @@ fn main() {
         ),
         std::env::consts::ARCH,
         std::env::consts::OS,
+        probe,
         samples,
-        OPS_PER_SAMPLE,
+        ops_per_sample,
         classes[0].n,
         classes[1].n,
         classes[0].mean,
